@@ -1,7 +1,7 @@
-# Vitrine (working name)
+# Vitrine
 
 A small glass shell for Windows 11, written in Rust: a dock, a dynamic island
-and a taskbar. Start menu, wallpaper and personalisation, and fast local file
+and a taskbar. Start menu, wallpaper and personalization, and fast local file
 search are still to come.
 
 ## Build (from WSL or Linux)
@@ -9,7 +9,7 @@ search are still to come.
 Set up once. The first line assumes Ubuntu or Debian; use your own package
 manager elsewhere. `cargo-xwin` downloads Microsoft's C runtime and Windows SDK,
 and using it accepts
-[Microsoft's licence](https://go.microsoft.com/fwlink/?LinkId=2086102).
+[Microsoft's license](https://go.microsoft.com/fwlink/?LinkId=2086102).
 
 ```bash
 sudo apt install clang lld llvm
@@ -35,7 +35,7 @@ and `cargo test` work as usual.
 - **Dock** along the bottom with your pinned items, magnified on hover.
 - **Island** at the top: a clock that opens into date, memory and battery.
 - **Taskbar** (off by default): replaces the Windows taskbar and the dock.
-- Live blur, rounded glass, light/dark and accent colour from Windows. Solid
+- Live blur, rounded glass, light/dark and accent color from Windows. Solid
   when Windows transparency effects are off.
 - Hides while something is full-screen.
 
@@ -50,13 +50,13 @@ Turn it on with **Use Vitrine taskbar** in the right-click menu, or
 
 - Start, then pinned and running apps in the middle; quick settings and clock on
   the right. Start, quick settings and notifications open Windows' own.
-- Click an app to open it, bring it forward or minimise it. Repeated clicks walk
+- Click an app to open it, bring it forward or minimize it. Repeated clicks walk
   through its windows. Middle-click opens another window.
 - **No tray icons yet.** Turn the taskbar off when you need one.
 - It sets the Windows taskbar to auto-hide and hides it. Auto-hide applies to
   all monitors, so secondary taskbars will hide themselves too.
 
-Start the exe from Windows while the taskbar is on: programs launched from a WSL
+Start the .exe from Windows while the taskbar is on: programs launched from a WSL
 terminal may be closed along with it.
 
 ### Getting the Windows taskbar back
@@ -69,7 +69,7 @@ killed, the next start restores it, or run this while Vitrine is not running:
 .\vitrine.exe --restore
 ```
 
-By hand: Settings, Personalisation, Taskbar, Taskbar behaviours, and turn off
+By hand: Settings, Personalization, Taskbar, Taskbar behaviors, and turn off
 automatic hiding. Then restart Explorer or sign out.
 
 ## Design
@@ -89,7 +89,7 @@ automatic hiding. Then restart Explorer or sign out.
 | `windows_list.rs` | Reading and controlling open windows |
 | `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
 | `buttons.rs`, `layout.rs`, `spring.rs`, `config.rs`, `clock.rs` | Plain logic with unit tests |
-| `theme.rs`, `icons.rs` | Colours and shell icons |
+| `theme.rs`, `icons.rs` | Colors and shell icons |
 
 Check the memory budget while it runs:
 
@@ -111,7 +111,7 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
 3. **Start menu.** A glass launcher on the Win key (low-level keyboard hook),
    sharing the search index.
 4. **Island extras.** Media controls, volume, notifications.
-5. **Wallpaper and personalisation.** `IDesktopWallpaper` for per-monitor
+5. **Wallpaper and personalization.** `IDesktopWallpaper` for per-monitor
    pictures and slideshows, then accent and theme controls.
 
 ## References
@@ -119,4 +119,4 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
 Ideas, not code, from [Smooth](https://github.com/fursonek/smooth) (GPL-3.0,
 pure Rust, closest to this design) and
 [Seelen UI](https://github.com/eythaann/Seelen-UI) (AGPL-3.0, web-view based).
-Copying code from either would put this project under that licence.
+Copying code from either would put this project under that license.
