@@ -1,0 +1,200 @@
+//! Dock and taskbar geometry. No Windows calls.
+
+/// A rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bounds {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Bounds {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// Something clickable on the taskbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Start,
+    App(usize),
+    QuickSettings,
+    Clock,
+}
+
+#[derive(Debug)]
+pub struct BarLayout {
+    pub start: Bounds,
+    pub apps: Vec<Bounds>,
+    pub quick: Bounds,
+    pub clock: Bounds,
+}
+
+impl BarLayout {
+    /// Start and the apps sit together in the middle, system items at the right.
+    /// App buttons narrow when there are too many to fit.
+    pub fn new(width: f32, height: f32, count: usize, scale: f32) -> Self {
+        let pad = 4.0 * scale;
+        let gap = 4.0 * scale;
+        let side = height - pad * 2.0;
+        let item = |x: f32, w: f32| Bounds { x, y: pad, w, h: side };
+
+        let clock = item(width - pad - 100.0 * scale, 100.0 * scale);
+        let quick = item(clock.x - gap - side, side);
+
+        let room = (quick.x - gap - pad).max(0.0);
+        let n = count as f32;
+        // Each app takes one step: a gap and then its button. Both shrink.
+        let step = ((room - side).max(0.0) / n.max(1.0)).min(side + gap);
+        let spacing = gap.min(step / 4.0);
+        let total = side + n * step;
+        let left = ((width - total) / 2.0).min(pad + room - total).max(pad);
+
+        let apps = (0..count)
+            .map(|i| item(left + side + spacing + i as f32 * step, step - spacing))
+            .collect();
+        Self { start: item(left, side), apps, quick, clock }
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<Target> {
+        if self.start.contains(x, y) {
+            Some(Target::Start)
+        } else if self.quick.contains(x, y) {
+            Some(Target::QuickSettings)
+        } else if self.clock.contains(x, y) {
+            Some(Target::Clock)
+        } else {
+            self.apps.iter().position(|b| b.contains(x, y)).map(Target::App)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DockMetrics {
+    /// Icon edge at rest, in physical pixels.
+    pub icon: f32,
+    pub gap: f32,
+    pub pad: f32,
+    /// Extra scale of the icon under the pointer: 0.5 means 150%.
+    pub magnify: f32,
+}
+
+impl DockMetrics {
+    /// Pointer distance over which neighbours still grow.
+    fn reach(&self) -> f32 {
+        (self.icon + self.gap) * 2.5
+    }
+
+    fn rest_width(&self, count: usize) -> f32 {
+        let n = count as f32;
+        self.pad * 2.0 + n * self.icon + (n - 1.0).max(0.0) * self.gap
+    }
+
+    /// Upper bound of the panel width, used to size the window once.
+    pub fn max_width(&self, count: usize) -> f32 {
+        self.rest_width(count) + count as f32 * self.icon * self.magnify
+    }
+
+    pub fn panel_height(&self) -> f32 {
+        self.icon + self.pad * 2.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    pub left: f32,
+    pub size: f32,
+}
+
+fn scale_for(distance: f32, reach: f32, magnify: f32) -> f32 {
+    if distance >= reach {
+        return 1.0;
+    }
+    1.0 + magnify * 0.5 * (1.0 + (std::f32::consts::PI * distance / reach).cos())
+}
+
+/// Places `count` icons in a panel centred on `center_x`.
+///
+/// `strength` is 0 at rest and 1 when fully hovered. Distances are measured
+/// against the resting positions, so icons do not chase the pointer.
+/// Returns the slots and the panel width.
+pub fn arrange(
+    metrics: &DockMetrics,
+    count: usize,
+    center_x: f32,
+    pointer_x: f32,
+    strength: f32,
+) -> (Vec<Slot>, f32) {
+    let rest_left = center_x - metrics.rest_width(count) / 2.0 + metrics.pad;
+    let sizes: Vec<f32> = (0..count)
+        .map(|i| {
+            let rest_center = rest_left + i as f32 * (metrics.icon + metrics.gap) + metrics.icon / 2.0;
+            let distance = (pointer_x - rest_center).abs();
+            metrics.icon * scale_for(distance, metrics.reach(), metrics.magnify * strength)
+        })
+        .collect();
+
+    let gaps = metrics.gap * count.saturating_sub(1) as f32;
+    let width = metrics.pad * 2.0 + sizes.iter().sum::<f32>() + gaps;
+    let mut left = center_x - width / 2.0 + metrics.pad;
+    let slots = sizes
+        .into_iter()
+        .map(|size| {
+            let slot = Slot { left, size };
+            left += size + metrics.gap;
+            slot
+        })
+        .collect();
+    (slots, width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M: DockMetrics = DockMetrics { icon: 48.0, gap: 8.0, pad: 10.0, magnify: 0.5 };
+
+    #[test]
+    fn resting_dock_is_even() {
+        let (slots, width) = arrange(&M, 3, 300.0, 0.0, 0.0);
+        assert_eq!(width, 180.0);
+        assert!(slots.iter().all(|s| s.size == 48.0));
+        assert_eq!(slots[1].left + 24.0, 300.0);
+    }
+
+    #[test]
+    fn hovered_icon_is_the_largest_and_fits_the_window() {
+        let (slots, width) = arrange(&M, 5, 400.0, 400.0, 1.0);
+        assert_eq!(slots[2].size, 72.0);
+        assert!(slots[0].size < slots[1].size && slots[1].size < slots[2].size);
+        assert!(width <= M.max_width(5));
+    }
+
+    #[test]
+    fn bar_centres_apps_and_hits_them() {
+        let bar = BarLayout::new(1000.0, 48.0, 3, 1.0);
+        let last = bar.apps[2];
+        assert_eq!(bar.start.x, 1000.0 - (last.x + last.w));
+        assert_eq!(bar.hit(last.x + 1.0, 20.0), Some(Target::App(2)));
+        assert_eq!(bar.hit(bar.clock.x + 1.0, 20.0), Some(Target::Clock));
+        assert_eq!(bar.hit(1.0, 20.0), None);
+    }
+
+    #[test]
+    fn crowded_bar_never_overlaps_the_system_items() {
+        for count in [0, 1, 12, 40, 200] {
+            let bar = BarLayout::new(800.0, 48.0, count, 1.0);
+            let end = bar.apps.last().map_or(bar.start.x + bar.start.w, |b| b.x + b.w);
+            assert!(bar.start.x >= 0.0 && end <= bar.quick.x, "{count} apps overflow");
+        }
+    }
+
+    #[test]
+    fn empty_dock_does_not_panic() {
+        let (slots, width) = arrange(&M, 0, 100.0, 100.0, 1.0);
+        assert!(slots.is_empty());
+        assert_eq!(width, 20.0);
+    }
+}

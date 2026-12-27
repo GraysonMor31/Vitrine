@@ -1,0 +1,193 @@
+//! Reads the open windows, the way Alt+Tab chooses them, and acts on them.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_LWIN,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    ShowWindow, GWL_EXSTYLE, GW_OWNER, SC_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_SYSCOMMAND,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+use crate::buttons::OpenWindow;
+
+fn handle(id: isize) -> HWND {
+    HWND(id as *mut c_void)
+}
+
+/// Looking up a window's program costs a cross-process call, so remember it.
+#[derive(Default)]
+pub struct WindowList {
+    known: HashMap<(isize, u32), OpenWindow>,
+}
+
+impl WindowList {
+    /// Taskbar windows, front-most first.
+    pub fn read(&mut self) -> Vec<OpenWindow> {
+        let mut found: Vec<isize> = Vec::new();
+        let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut _ as isize)) };
+
+        let mut known = HashMap::new();
+        let open = found
+            .into_iter()
+            .filter_map(|id| {
+                let mut process = 0;
+                unsafe { GetWindowThreadProcessId(handle(id), Some(&mut process)) };
+                if process == std::process::id() {
+                    return None;
+                }
+                let window = self.known.remove(&(id, process)).unwrap_or_else(|| OpenWindow {
+                    id,
+                    exe: program(process),
+                    app_id: app_id(handle(id)),
+                });
+                known.insert((id, process), window.clone());
+                Some(window)
+            })
+            .collect();
+        self.known = known;
+        open
+    }
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
+    if on_taskbar(hwnd) {
+        // SAFETY: `read` passes a live Vec and EnumWindows is synchronous.
+        let found = unsafe { &mut *(list.0 as *mut Vec<isize>) };
+        found.push(hwnd.0 as isize);
+    }
+    true.into()
+}
+
+fn on_taskbar(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
+            return false;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if style & WS_EX_APPWINDOW.0 == 0 {
+            if style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+                return false;
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
+                return false;
+            }
+        }
+        // Cloaked windows are suspended Store apps or on another desktop.
+        let mut cloaked = 0u32;
+        let asked = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        );
+        asked.is_err() || cloaked == 0
+    }
+}
+
+/// Full path of a process's program, or empty when Windows will not say.
+pub fn program(process: u32) -> String {
+    unsafe {
+        let Ok(opened) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else {
+            return String::new();
+        };
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let asked = QueryFullProcessImageNameW(
+            opened,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        );
+        let _ = CloseHandle(opened);
+        match asked {
+            Ok(()) => String::from_utf16_lossy(&buffer[..length as usize]),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+fn app_id(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?.to_string();
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+pub fn foreground() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+pub fn activate(id: isize) {
+    let hwnd = handle(id);
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn minimize(id: isize) {
+    post(id, WM_SYSCOMMAND, SC_MINIMIZE as usize);
+}
+
+/// Asks politely, as the close button does.
+pub fn close(id: isize) {
+    post(id, WM_CLOSE, 0);
+}
+
+fn post(id: isize, message: u32, wparam: usize) {
+    let _ = unsafe { PostMessageW(Some(handle(id)), message, WPARAM(wparam), LPARAM(0)) };
+}
+
+/// Presses the Windows key, with `letter` if given, to open Windows' own
+/// Start menu, quick settings (A) or notifications (N).
+pub fn windows_key(letter: Option<char>) {
+    let key = |key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() },
+        },
+    };
+    let down = KEYBD_EVENT_FLAGS(0);
+    let mut inputs = vec![key(VK_LWIN, down)];
+    if let Some(letter) = letter {
+        // Virtual-key codes for letters are their upper-case ASCII values.
+        let code = VIRTUAL_KEY(letter.to_ascii_uppercase() as u16);
+        inputs.push(key(code, down));
+        inputs.push(key(code, KEYEVENTF_KEYUP));
+    }
+    inputs.push(key(VK_LWIN, KEYEVENTF_KEYUP));
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    /// Changes nothing. Run with `-- --ignored --nocapture` to see which
+    /// windows would get a button.
+    #[test]
+    #[ignore = "reads the live desktop"]
+    fn list_taskbar_windows() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        for window in super::WindowList::default().read() {
+            println!("{} | app id: {:?}", window.exe, window.app_id);
+        }
+    }
+}
