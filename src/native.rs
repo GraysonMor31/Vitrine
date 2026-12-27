@@ -17,8 +17,10 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
+    FindWindowExW, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
 };
+
+use crate::windows_list;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -51,8 +53,21 @@ fn read_saved() -> Option<Saved> {
     Saved::parse(&std::fs::read_to_string(state_path()).ok()?)
 }
 
+/// Explorer's taskbar. Other shells put a window of the same class in front of
+/// it to receive tray icons, so the owning program has to match too.
 fn tray() -> Option<HWND> {
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()
+    let mut after = None;
+    while let Ok(hwnd) =
+        unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), PCWSTR::null()) }
+    {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
+        if windows_list::program(process).to_lowercase().ends_with("\\explorer.exe") {
+            return Some(hwnd);
+        }
+        after = Some(hwnd);
+    }
+    None
 }
 
 fn appbar_data() -> APPBARDATA {
@@ -81,6 +96,12 @@ fn set_visible(visible: bool) {
 /// Saves the current setting, starts the guard, then hides the primary taskbar.
 /// Nothing is changed unless both of the first two succeed.
 pub fn hide() -> Result<(), String> {
+    let hwnd = tray().ok_or("the Windows taskbar was not found")?;
+    // Hidden with no record of ours means another shell is in charge. Taking
+    // over would leave neither of us able to put things back correctly.
+    if read_saved().is_none() && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return Err("another program is already hiding the Windows taskbar".into());
+    }
     let mut data = appbar_data();
     let current = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32;
     // A file left by a crash holds the real original; do not overwrite it with

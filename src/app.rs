@@ -162,7 +162,7 @@ impl App {
                     taskbar.render(renderer, theme)?;
                 }
                 ABN_FULLSCREENAPP => {
-                    self.fullscreen_announced = lparam.0 != 0;
+                    self.fullscreen_announced = lparam.0 != 0 && win::foreground_fills_screen();
                     self.show_panels();
                 }
                 _ => {}

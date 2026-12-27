@@ -47,6 +47,14 @@ pub struct Button {
     pub windows: Vec<isize>,
 }
 
+/// Windows 11 turned Notepad, Paint and others into packaged apps: the program
+/// in the Windows folder only starts the real one, installed elsewhere under
+/// the same file name. Both paths are lower-case.
+fn stands_for(pin: &str, exe: &str) -> bool {
+    let name = |path: &str| path.rsplit('\\').next().map(str::to_string);
+    pin.contains(":\\windows\\") && exe.contains("\\windowsapps\\") && name(pin) == name(exe)
+}
+
 /// Pins first, in settings order, then other running apps. `previous` is the
 /// last order of keys, so buttons do not jump around as focus changes.
 pub fn arrange(pins: &[String], open: &[OpenWindow], previous: &[String]) -> Vec<Button> {
@@ -66,7 +74,8 @@ pub fn arrange(pins: &[String], open: &[OpenWindow], previous: &[String]) -> Vec
         let key = window.key();
         let existing = buttons
             .iter()
-            .position(|b| b.key == key || (!exe.is_empty() && b.key == exe));
+            .position(|b| b.key == key || (!exe.is_empty() && b.key == exe))
+            .or_else(|| buttons[..pinned].iter().position(|b| stands_for(&b.key, &exe)));
         match existing {
             Some(index) => buttons[index].windows.push(window.id),
             None => buttons.push(Button {
@@ -121,6 +130,19 @@ mod tests {
         let buttons = arrange(&pins, &open, &previous);
         let windows: Vec<_> = buttons.iter().map(|b| b.windows.clone()).collect();
         assert_eq!(windows, vec![vec![2], vec![3], vec![1]]);
+    }
+
+    #[test]
+    fn a_system_pin_claims_its_packaged_app_and_nothing_else() {
+        let pins = vec!["C:\\Windows\\System32\\notepad.exe".to_string()];
+        let packaged = OpenWindow {
+            app_id: Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".to_string()),
+            ..window(1, "C:\\Program Files\\WindowsApps\\Notepad_11\\Notepad\\Notepad.exe")
+        };
+        let namesake = window(2, "D:\\tools\\notepad.exe");
+        let buttons = arrange(&pins, &[packaged, namesake], &[]);
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(buttons[0].windows, vec![1]);
     }
 
     #[test]
