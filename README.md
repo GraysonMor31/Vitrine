@@ -1,0 +1,122 @@
+# Vitrine (working name)
+
+A small glass shell for Windows 11, written in Rust: a dock, a dynamic island
+and a taskbar. Start menu, wallpaper and personalisation, and fast local file
+search are still to come.
+
+## Build (from WSL or Linux)
+
+Set up once. The first line assumes Ubuntu or Debian; use your own package
+manager elsewhere. `cargo-xwin` downloads Microsoft's C runtime and Windows SDK,
+and using it accepts
+[Microsoft's licence](https://go.microsoft.com/fwlink/?LinkId=2086102).
+
+```bash
+sudo apt install clang lld llvm
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+```
+
+Then:
+
+```bash
+cargo xwin build --release --target x86_64-pc-windows-msvc
+CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=/usr/bin/env cargo xwin test --target x86_64-pc-windows-msvc
+```
+
+The exe is `target/x86_64-pc-windows-msvc/release/vitrine.exe`. A plain
+`cargo build` targets Linux and fails inside `windows-future`.
+
+On Windows with Rust and the Visual Studio C++ tools, `cargo build --release`
+and `cargo test` work as usual.
+
+## What it does
+
+- **Dock** along the bottom with your pinned items, magnified on hover.
+- **Island** at the top: a clock that opens into date, memory and battery.
+- **Taskbar** (off by default): replaces the Windows taskbar and the dock.
+- Live blur, rounded glass, light/dark and accent colour from Windows. Solid
+  when Windows transparency effects are off.
+- Hides while something is full-screen.
+
+Right-click any of them for settings, reload, the taskbar switch or quit.
+Settings are in `%APPDATA%\Vitrine\config.txt`; errors go to `vitrine.log`
+beside it. Primary monitor only for now.
+
+## Taskbar
+
+Turn it on with **Use Vitrine taskbar** in the right-click menu, or
+`taskbar = true` in the settings.
+
+- Start, then pinned and running apps in the middle; quick settings and clock on
+  the right. Start, quick settings and notifications open Windows' own.
+- Click an app to open it, bring it forward or minimise it. Repeated clicks walk
+  through its windows. Middle-click opens another window.
+- **No tray icons yet.** Turn the taskbar off when you need one.
+- It sets the Windows taskbar to auto-hide and hides it. Auto-hide applies to
+  all monitors, so secondary taskbars will hide themselves too.
+
+Start the exe from Windows while the taskbar is on: programs launched from a WSL
+terminal may be closed along with it.
+
+### Getting the Windows taskbar back
+
+Turning the switch off or quitting restores it. So does a crash or "End task",
+through a small second `vitrine.exe` process that watches the first. If both are
+killed, the next start restores it, or run this while Vitrine is not running:
+
+```powershell
+.\vitrine.exe --restore
+```
+
+By hand: Settings, Personalisation, Taskbar, Taskbar behaviours, and turn off
+automatic hiding. Then restart Explorer or sign out.
+
+## Design
+
+| Choice | Why |
+| --- | --- |
+| Rust with Microsoft's `windows` crate, nothing else | Small exe, little resident memory |
+| No WebView2 or Electron | A web view alone can use most of a 100 MB budget |
+| Windows.UI.Composition for blur, tint and clipping | The GPU does the compositing |
+| Software (WARP) Direct2D for drawing | Keeps the GPU driver out of the process |
+
+| File | Contents |
+| --- | --- |
+| `glass.rs`, `draw.rs` | The reusable glass panel and drawing helpers |
+| `dock.rs`, `island.rs`, `taskbar.rs` | The panels |
+| `native.rs` | Hiding and restoring the Windows taskbar |
+| `windows_list.rs` | Reading and controlling open windows |
+| `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
+| `buttons.rs`, `layout.rs`, `spring.rs`, `config.rs`, `clock.rs` | Plain logic with unit tests |
+| `theme.rs`, `icons.rs` | Colours and shell icons |
+
+Check the memory budget while it runs:
+
+```powershell
+Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.PrivateMemorySize64/1MB,1)}}
+```
+
+## Roadmap
+
+1. **Taskbar:** tray icons, window previews, other monitors.
+2. **File search.** Read the NTFS master file table once
+   (`FSCTL_ENUM_USN_DATA`), then follow the change journal, as Everything does.
+   Local names only: no web, no AI. This needs administrator rights, so it
+   belongs in a small separate service; the UI stays unprivileged. Non-NTFS
+   drives need a folder walk instead.
+   - Budget risk: at roughly 35 to 40 bytes per file, a million files is about
+     40 MB and three million is past 100 MB. With several large drives you may
+     need to choose which to index, or keep part of the index on disk.
+3. **Start menu.** A glass launcher on the Win key (low-level keyboard hook),
+   sharing the search index.
+4. **Island extras.** Media controls, volume, notifications.
+5. **Wallpaper and personalisation.** `IDesktopWallpaper` for per-monitor
+   pictures and slideshows, then accent and theme controls.
+
+## References
+
+Ideas, not code, from [Smooth](https://github.com/fursonek/smooth) (GPL-3.0,
+pure Rust, closest to this design) and
+[Seelen UI](https://github.com/eythaann/Seelen-UI) (AGPL-3.0, web-view based).
+Copying code from either would put this project under that licence.
