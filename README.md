@@ -56,6 +56,9 @@ Turn it on with **Use Vitrine taskbar** in the right-click menu, or
 - It sets the Windows taskbar to auto-hide and hides it. Auto-hide applies to
   all monitors, so secondary taskbars will hide themselves too.
 
+Close other shells first (Smooth, Seelen UI and the like). Vitrine refuses to
+turn its taskbar on while another program is hiding the Windows one.
+
 Start the exe from Windows while the taskbar is on: programs launched from a WSL
 terminal may be closed along with it.
 

@@ -1,8 +1,14 @@
 //! Window creation and the small Win32 helpers shared by the dock and island.
 
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::UI::WindowsAndMessaging::MF_CHECKED;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed, GWL_STYLE,
+    MF_CHECKED, WS_CAPTION,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
@@ -120,12 +126,48 @@ pub fn work_area() -> Result<RECT> {
 /// True while a game, video or presentation owns the screen.
 pub fn fullscreen_app_running() -> bool {
     match unsafe { SHQueryUserNotificationState() } {
-        Ok(state) => {
-            state == QUNS_BUSY
-                || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                || state == QUNS_PRESENTATION_MODE
+        Ok(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE => {
+            true
         }
+        // "Busy" is also reported for see-through overlays from recorders and
+        // GPU tools, so check the window actually in use.
+        Ok(state) => state == QUNS_BUSY && foreground_fills_screen(),
         Err(_) => false,
+    }
+}
+
+/// Whether the window in use covers its whole monitor.
+pub fn foreground_fills_screen() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut class) as usize;
+        // The desktop covers the screen too.
+        let class = String::from_utf16_lossy(&class[..length]);
+        if class == "Progman" || class == "WorkerW" {
+            return false;
+        }
+        // A maximised window reaches every edge when the taskbar auto-hides.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if IsZoomed(hwnd).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let mut window = RECT::default();
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetWindowRect(hwnd, &mut window).is_err()
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                .as_bool()
+        {
+            return false;
+        }
+        let screen = monitor.rcMonitor;
+        window.left <= screen.left
+            && window.top <= screen.top
+            && window.right >= screen.right
+            && window.bottom >= screen.bottom
     }
 }
 
