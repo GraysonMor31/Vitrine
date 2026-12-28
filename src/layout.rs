@@ -24,6 +24,23 @@ pub enum Target {
     Clock,
 }
 
+/// Where Start and the apps sit on the taskbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Center,
+    Left,
+}
+
+impl Align {
+    /// As written in the settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Left => "left",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct BarLayout {
     pub start: Bounds,
@@ -33,9 +50,9 @@ pub struct BarLayout {
 }
 
 impl BarLayout {
-    /// Start and the apps sit together in the middle, system items at the right.
-    /// App buttons narrow when there are too many to fit.
-    pub fn new(width: f32, height: f32, count: usize, scale: f32) -> Self {
+    /// Start and the apps sit together, in the middle or at the left, and system
+    /// items at the right. App buttons narrow when there are too many to fit.
+    pub fn new(width: f32, height: f32, count: usize, scale: f32, align: Align) -> Self {
         let pad = 4.0 * scale;
         let gap = 4.0 * scale;
         let side = height - pad * 2.0;
@@ -50,7 +67,10 @@ impl BarLayout {
         let step = ((room - side).max(0.0) / n.max(1.0)).min(side + gap);
         let spacing = gap.min(step / 4.0);
         let total = side + n * step;
-        let left = ((width - total) / 2.0).min(pad + room - total).max(pad);
+        let left = match align {
+            Align::Center => ((width - total) / 2.0).min(pad + room - total).max(pad),
+            Align::Left => pad,
+        };
 
         let apps = (0..count)
             .map(|i| item(left + side + spacing + i as f32 * step, step - spacing))
@@ -407,7 +427,7 @@ mod tests {
 
     #[test]
     fn bar_centres_apps_and_hits_them() {
-        let bar = BarLayout::new(1000.0, 48.0, 3, 1.0);
+        let bar = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center);
         let last = bar.apps[2];
         assert_eq!(bar.start.x, 1000.0 - (last.x + last.w));
         assert_eq!(bar.hit(last.x + 1.0, 20.0), Some(Target::App(2)));
@@ -418,10 +438,21 @@ mod tests {
     #[test]
     fn crowded_bar_never_overlaps_the_system_items() {
         for count in [0, 1, 12, 40, 200] {
-            let bar = BarLayout::new(800.0, 48.0, count, 1.0);
-            let end = bar.apps.last().map_or(bar.start.x + bar.start.w, |b| b.x + b.w);
-            assert!(bar.start.x >= 0.0 && end <= bar.quick.x, "{count} apps overflow");
+            for align in [Align::Center, Align::Left] {
+                let bar = BarLayout::new(800.0, 48.0, count, 1.0, align);
+                let end = bar.apps.last().map_or(bar.start.x + bar.start.w, |b| b.x + b.w);
+                assert!(bar.start.x >= 0.0 && end <= bar.quick.x, "{count} apps overflow");
+            }
         }
+    }
+
+    #[test]
+    fn a_left_bar_starts_at_the_edge() {
+        let centred = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center);
+        let left = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Left);
+        assert_eq!(left.start.x, 4.0);
+        assert_eq!(left.apps[1].x - left.start.x, centred.apps[1].x - centred.start.x);
+        assert_eq!((left.quick, left.clock), (centred.quick, centred.clock));
     }
 
     #[test]

@@ -5,10 +5,12 @@ use std::time::Instant;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, SW_SHOWNORMAL};
 
 use crate::config::Config;
+use crate::drag::{self, Drag};
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{arrange, DockMetrics, Slot};
 use crate::spring::Spring;
@@ -33,6 +35,8 @@ pub struct Dock {
     hover: Spring,
     tracking: bool,
     last_tick: Option<Instant>,
+    /// The pin being pressed or dragged, by path.
+    drag: Option<Drag<String>>,
 }
 
 impl Dock {
@@ -47,6 +51,7 @@ impl Dock {
             hover: Spring::new(0.0, 380.0, 34.0),
             tracking: false,
             last_tick: None,
+            drag: None,
         })
     }
 
@@ -159,14 +164,22 @@ impl Dock {
         }
     }
 
-    pub fn pointer_moved(&mut self, x: f32, renderer: &Renderer, theme: &Theme) -> Result<()> {
+    pub fn pointer_moved(
+        &mut self,
+        x: f32,
+        y: f32,
+        renderer: &Renderer,
+        theme: &Theme,
+    ) -> Result<()> {
         if !self.tracking {
             win::track_leave(self.glass.hwnd);
             self.tracking = true;
         }
+        let slack = drag::SLACK * self.scale;
+        let moved = self.drag.as_mut().is_some_and(|held| held.follow(x, y, slack)) && self.carry(x);
         // Windows can repeat a move when the input region changes; repainting
         // for it would change the region again, forever.
-        if x == self.pointer_x && self.hover.target == 1.0 {
+        if x == self.pointer_x && self.hover.target == 1.0 && !moved {
             return Ok(());
         }
         self.pointer_x = x;
@@ -202,15 +215,66 @@ impl Dock {
         self.render(renderer, theme)
     }
 
-    pub fn click(&self, x: f32, y: f32) {
+    /// The pin whose icon is under the pointer.
+    fn pin_at(&self, x: f32, y: f32) -> Option<&Pin> {
         let (slots, _) = self.slots();
         let baseline = self.baseline();
         let hit = slots.iter().position(|slot| {
             x >= slot.left && x < slot.left + slot.size && y >= baseline - slot.size && y <= baseline
         });
-        if let Some(pin) = hit.and_then(|index| self.pins.get(index)) {
+        hit.and_then(|index| self.pins.get(index))
+    }
+
+    pub fn click(&self, x: f32, y: f32) {
+        if let Some(pin) = self.pin_at(x, y) {
             open(&pin.path);
         }
+    }
+
+    /// The button went down: perhaps the start of a drag.
+    pub fn press(&mut self, x: f32, y: f32) {
+        let Some(pin) = self.pin_at(x, y) else { return };
+        self.drag = Some(Drag::new(pin.path.clone(), x, y));
+        unsafe { SetCapture(self.glass.hwnd) };
+    }
+
+    /// Moves the dragged pin to where the pointer is. Returns whether it moved.
+    fn carry(&mut self, x: f32) -> bool {
+        let Some(held) = &self.drag else { return false };
+        let Some(from) = self.pins.iter().position(|pin| pin.path == held.item) else {
+            return false;
+        };
+        // Judged by where the icons rest, which magnifying does not disturb.
+        let (slots, _) =
+            arrange(&self.metrics, self.pins.len(), self.window.0 / 2.0, x, 0.0);
+        let resting: Vec<Bounds> = slots
+            .iter()
+            .map(|slot| Bounds { x: slot.left, y: 0.0, w: slot.size, h: 0.0 })
+            .collect();
+        match drag::nearest(&resting, x, 0.0) {
+            Some(to) if to != from => {
+                drag::shift(&mut self.pins, from, to);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The button came up. After a drag, returns the order the pins are now
+    /// in; `None` means it was a click.
+    pub fn release(&mut self) -> Option<Vec<String>> {
+        let held = self.drag.take()?;
+        let _ = unsafe { ReleaseCapture() };
+        if held.moving {
+            // Let go outside the window, this reports the pointer gone at once.
+            win::track_leave(self.glass.hwnd);
+        }
+        held.moving.then(|| self.pins.iter().map(|pin| pin.path.clone()).collect())
+    }
+
+    /// Something else took the mouse. Returns whether a drag was under way.
+    pub fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some_and(|held| held.moving)
     }
 }
 

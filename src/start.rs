@@ -15,16 +15,18 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW, WM_APP,
 };
 
 use crate::config::{self, Config};
+use crate::drag::{self, Drag};
 use crate::draw::{fade, fill, font, single_line, text, text_width};
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
-use crate::layout::{Move, StartLayout};
+use crate::layout::{Align, Move, StartLayout};
 use crate::search::{self, App};
 use crate::theme::Theme;
 use crate::{apps, icons, win};
@@ -46,7 +48,7 @@ pub enum Reply {
     /// Close and give the keyboard back to whoever had it.
     Dismiss,
     Open(String),
-    /// Save a name that was just typed.
+    /// Save a change made in the menu.
     Change(Change),
 }
 
@@ -54,6 +56,19 @@ pub enum Reply {
 pub enum Change {
     NewGroup { name: String, path: String },
     RenameGroup { from: String, to: String },
+    /// What was dragged, all of its kind in their new order.
+    ReorderPins(Vec<String>),
+    ReorderGroups(Vec<String>),
+    ReorderMembers { group: String, paths: Vec<String> },
+}
+
+/// What can be dragged about: the tiles of one grid.
+#[derive(Clone, Copy)]
+enum Grid {
+    Pins,
+    Groups,
+    /// The apps in the group being looked into.
+    Members,
 }
 
 /// What the search box is being used to name.
@@ -104,6 +119,9 @@ pub struct StartMenu {
     /// The first half of a character typed as two UTF-16 units.
     surrogate: Option<u16>,
     selected: Option<usize>,
+    /// The tile being pressed or dragged: its grid and where in it. `None`
+    /// inside once the list has changed under the drag.
+    drag: Option<Drag<Option<(Grid, usize)>>>,
     scroll: f32,
     /// Where the pointer last was, to tell movement from repeated messages.
     pointer: (f32, f32),
@@ -133,6 +151,7 @@ impl StartMenu {
             query: String::new(),
             surrogate: None,
             selected: None,
+            drag: None,
             scroll: 0.0,
             pointer: (-1.0, -1.0),
             tracking: false,
@@ -170,7 +189,11 @@ impl StartMenu {
         let width = ((WIDTH * s) as i32).min(work.right - work.left);
         // Leaves the top of the screen to the island.
         let height = ((HEIGHT * s) as i32).min(work.bottom - work.top - (64.0 * s) as i32);
-        let x = work.left + (work.right - work.left - width) / 2;
+        // Above the Start button, wherever the taskbar has it.
+        let x = match config.taskbar_align {
+            Align::Left => work.left + (6.0 * s) as i32,
+            Align::Center => work.left + (work.right - work.left - width) / 2,
+        };
         let y = work.bottom - height - (4.0 * s) as i32;
         self.glass.place(x, y, width, height)?;
         self.glass.set_tint(theme.tint)?;
@@ -201,6 +224,9 @@ impl StartMenu {
         }
         self.open = false;
         self.tracking = false;
+        if self.drag.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
         let _ = unsafe { ShowWindow(self.glass.hwnd, SW_HIDE) };
         // Icons and the drawing surface are most of what the menu costs.
         self.icons.clear();
@@ -234,10 +260,15 @@ impl StartMenu {
             return Ok(());
         }
         self.configure(config);
+        self.restore();
+        self.render(renderer, theme)
+    }
+
+    /// Lists things as the settings have them again, without moving the view.
+    fn restore(&mut self) {
         let scroll = self.scroll;
         self.arrange();
         self.scroll = scroll.min(self.layout().max_scroll());
-        self.render(renderer, theme)
     }
 
     /// Rebuilds what is listed after the query, the apps or the settings change.
@@ -259,6 +290,9 @@ impl StartMenu {
         let found = self.searching() && !self.results.is_empty();
         self.selected = found.then_some(0);
         self.scroll = 0.0;
+        if let Some(held) = &mut self.drag {
+            held.item = None;
+        }
     }
 
     fn searching(&self) -> bool {
@@ -443,6 +477,14 @@ impl StartMenu {
     }
 
     pub fn key(&mut self, key: VIRTUAL_KEY, renderer: &Renderer, theme: &Theme) -> Result<Reply> {
+        // While something is being dragged, Escape puts it back.
+        if self.dragging() {
+            if key == VK_ESCAPE {
+                self.restore();
+                self.render(renderer, theme)?;
+            }
+            return Ok(Reply::Stay);
+        }
         if self.naming.is_some() {
             match key {
                 VK_ESCAPE => self.naming = None,
@@ -480,7 +522,111 @@ impl StartMenu {
         Ok(Reply::Stay)
     }
 
-    pub fn click(
+    fn dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|held| held.moving && held.item.is_some())
+    }
+
+    /// The button went down: on a tile, perhaps the start of a drag.
+    pub fn press(&mut self, x: f32, y: f32) {
+        if self.naming.is_some() || self.searching() {
+            return;
+        }
+        let Some(index) = self.layout().hit(x, y, self.scroll) else { return };
+        let (pins, groups) = (self.pinned.len(), self.groups.len());
+        let held = match self.current_folder() {
+            Some(_) => (Grid::Members, index),
+            None if index < pins => (Grid::Pins, index),
+            None if index < pins + groups => (Grid::Groups, index - pins),
+            // The list of all apps is always by name.
+            None => return,
+        };
+        self.drag = Some(Drag::new(Some(held), x, y));
+        unsafe { SetCapture(self.glass.hwnd) };
+    }
+
+    /// Moves the dragged tile to the place in its grid nearest the pointer.
+    /// Returns whether anything moved.
+    fn carry(&mut self, x: f32, y: f32) -> bool {
+        let Some((grid, from)) = self.drag.as_ref().and_then(|held| held.item) else {
+            return false;
+        };
+        let (first, count) = match grid {
+            Grid::Pins => (0, self.pinned.len()),
+            Grid::Groups => (self.pinned.len(), self.groups.len()),
+            Grid::Members => (0, self.current_folder().map_or(0, |group| group.apps.len())),
+        };
+        let layout = self.layout();
+        let Some(tiles) = layout.items.get(first..first + count) else { return false };
+        let slots: Vec<Bounds> =
+            tiles.iter().map(|tile| layout.on_screen(*tile, self.scroll)).collect();
+        let Some(to) = drag::nearest(&slots, x, y) else { return false };
+        if to == from {
+            return false;
+        }
+        match grid {
+            Grid::Pins => drag::shift(&mut self.pinned, from, to),
+            Grid::Groups => drag::shift(&mut self.groups, from, to),
+            Grid::Members => {
+                let folder = self.folder.as_ref();
+                let group = self.groups.iter_mut().find(|group| Some(&group.name) == folder);
+                if let Some(group) = group {
+                    drag::shift(&mut group.apps, from, to);
+                }
+            }
+        }
+        if let Some(held) = &mut self.drag {
+            held.item = Some((grid, to));
+        }
+        self.selected = Some(first + to);
+        true
+    }
+
+    /// The order a grid is now in, to be saved.
+    fn order(&self, grid: Grid) -> Change {
+        let paths = |apps: &[App]| apps.iter().map(|app| app.path.clone()).collect();
+        match grid {
+            Grid::Pins => Change::ReorderPins(paths(&self.pinned)),
+            Grid::Groups => Change::ReorderGroups(
+                self.groups.iter().map(|group| group.name.clone()).collect(),
+            ),
+            Grid::Members => {
+                let group = self.current_folder();
+                Change::ReorderMembers {
+                    group: group.map_or_else(String::new, |group| group.name.clone()),
+                    paths: group.map_or_else(Vec::new, |group| paths(&group.apps)),
+                }
+            }
+        }
+    }
+
+    /// The button came up: the end of a drag, or an ordinary click.
+    pub fn release(
+        &mut self,
+        x: f32,
+        y: f32,
+        renderer: &Renderer,
+        theme: &Theme,
+    ) -> Result<Reply> {
+        if let Some(held) = self.drag.take() {
+            let _ = unsafe { ReleaseCapture() };
+            if held.moving {
+                let change = held.item.map(|(grid, _)| Reply::Change(self.order(grid)));
+                return Ok(change.unwrap_or(Reply::Stay));
+            }
+        }
+        self.click(x, y, renderer, theme)
+    }
+
+    /// Something else took the mouse: a drag is undone.
+    pub fn cancel_drag(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
+        if self.drag.take().is_some_and(|held| held.moving) {
+            self.restore();
+            self.render(renderer, theme)?;
+        }
+        Ok(())
+    }
+
+    fn click(
         &mut self,
         x: f32,
         y: f32,
@@ -528,6 +674,13 @@ impl StartMenu {
             return Ok(());
         }
         self.pointer = (x, y);
+        let slack = drag::SLACK * self.scale;
+        if self.drag.as_mut().is_some_and(|held| held.follow(x, y, slack)) {
+            if self.carry(x, y) {
+                self.render(renderer, theme)?;
+            }
+            return Ok(());
+        }
         let under = self.layout().hit(x, y, self.scroll);
         if under.is_some() && under != self.selected {
             self.selected = under;
@@ -539,7 +692,7 @@ impl StartMenu {
     pub fn pointer_left(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
         self.tracking = false;
         // While searching, the selection is what Enter opens, so keep it.
-        if self.open && !self.searching() && self.selected.is_some() {
+        if self.open && !self.searching() && !self.dragging() && self.selected.is_some() {
             self.selected = None;
             self.render(renderer, theme)?;
         }
@@ -554,7 +707,9 @@ impl StartMenu {
         if scroll != self.scroll {
             self.scroll = scroll;
             let (x, y) = self.pointer;
-            if let Some(under) = layout.hit(x, y, scroll) {
+            if self.dragging() {
+                self.carry(x, y);
+            } else if let Some(under) = layout.hit(x, y, scroll) {
                 self.selected = Some(under);
             }
             self.render(renderer, theme)?;

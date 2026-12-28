@@ -49,7 +49,7 @@ monitor only for now.
 | Page | What it changes |
 | --- | --- |
 | Appearance | Theme, glass color, accent color, glass opacity |
-| Taskbar and dock | Which bar is used, clock style, dock icon size and magnification |
+| Taskbar and dock | Which bar is used, clock style, taskbar alignment and size, dock icon size and magnification |
 | Pinned apps | Add, reorder and remove pins |
 | Wallpaper | Pick from a folder, fit, per display, slideshow |
 
@@ -65,9 +65,14 @@ window afterwards. Errors go to `vitrine.log` beside it.
 
 Turn it on with **Use Vitrine taskbar** in the right-click menu or the settings.
 
-- Start, then pinned and running apps in the middle; quick settings and clock on
-  the right. Start opens Vitrine's menu; quick settings and notifications open
+- Start, then pinned and running apps, with quick settings and clock on the
+  right. Start opens Vitrine's menu; quick settings and notifications open
   Windows' own.
+- Start and the apps sit in the middle, like a Mac, or at the left, like classic
+  Windows; the Start menu opens above them either way.
+- **Taskbar size** in the settings makes the whole bar smaller or larger.
+- Drag an app to move it. Pinned apps move among themselves and keep the order;
+  running ones move among themselves until they close.
 - Click an app to open it, bring it forward or minimize it. Repeated clicks walk
   through its windows. Middle-click opens another window.
 - Right-click a running app and choose **Pin to taskbar**, or a pinned one and
@@ -107,6 +112,12 @@ a grid, your groups as folders, and every installed app (the list Windows' own
 The Windows key still opens Windows' own Start menu. The list is read when the
 menu first opens and re-read each time after that, so new installs show up.
 
+### Moving things
+
+Drag a pinned app, a group, or an app inside a group to where you want it.
+Escape during a drag puts it back. Pins can be dragged on the taskbar or dock
+too, and the order is the same everywhere. "All apps" stays by name.
+
 ### Groups and pins
 
 Right-click an app for its menu:
@@ -120,7 +131,8 @@ Click a folder to open it. Its heading, Backspace or Escape goes back.
 Right-click a folder to rename or delete it. Deleting a group, or removing its
 last app, uninstalls nothing. Grouped apps stay in "All apps" too.
 
-Both are plain lines in the settings, which you can also edit by hand:
+Both are plain lines in the settings, shown in the order they are written, and
+you can also edit them by hand:
 
 ```text
 pin = %USERPROFILE%\Downloads
@@ -146,7 +158,7 @@ group = Games | shell:AppsFolder\Valve.Steam
 | `native.rs` | Hiding and restoring the Windows taskbar |
 | `windows_list.rs` | Reading and controlling open windows |
 | `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
-| `buttons.rs`, `layout.rs`, `search.rs`, `spring.rs`, `config.rs`, `color.rs`, `clock.rs` | Plain logic with unit tests |
+| `buttons.rs`, `layout.rs`, `drag.rs`, `search.rs`, `spring.rs`, `config.rs`, `color.rs`, `clock.rs` | Plain logic with unit tests |
 | `theme.rs`, `icons.rs` | Colors and shell icons |
 
 Check the memory budget while it runs:
@@ -166,9 +178,8 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
    - Budget risk: at roughly 35 to 40 bytes per file, a million files is about
      40 MB and three million is past 100 MB. With several large drives you may
      need to choose which to index, or keep part of the index on disk.
-3. **Start menu.** File results from the search index, dragging to reorder pins
-   and groups, and possibly opening on the Win key, which needs a low-level
-   keyboard hook.
+3. **Start menu.** File results from the search index, and possibly opening on
+   the Win key, which needs a low-level keyboard hook.
 4. **Island extras.** Media controls, volume, notifications.
 5. **Personalization.** Fonts, sizes and rounding, and wallpapers that move.
 
