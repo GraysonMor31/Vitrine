@@ -105,3 +105,44 @@ impl Theme {
         Color { A: self.tint.A.max(floor), ..self.tint }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn themed(change: impl FnOnce(&mut Config)) -> Theme {
+        let mut config = Config::default();
+        change(&mut config);
+        current(&config)
+    }
+
+    #[test]
+    fn a_chosen_theme_decides_the_text() {
+        let dark = themed(|c| c.theme = ThemeChoice::Dark);
+        let light = themed(|c| c.theme = ThemeChoice::Light);
+        assert_eq!((dark.text.r, light.text.r), (1.0, 0.08));
+        assert_eq!((dark.tint.R, light.tint.R), (24, 243));
+    }
+
+    #[test]
+    fn a_chosen_glass_colour_wins_over_the_theme() {
+        let pale = themed(|c| {
+            c.theme = ThemeChoice::Dark;
+            c.glass_color = Some(Rgb(240, 240, 240));
+        });
+        assert_eq!((pale.tint.R, pale.text.r), (240, 0.08));
+    }
+
+    #[test]
+    fn opacity_and_accent_come_from_the_settings() {
+        let theme = themed(|c| {
+            c.tint = 0.5;
+            c.accent = Some(Rgb(255, 0, 51));
+        });
+        // Solid when Windows has transparency effects turned off.
+        assert!(theme.tint.A == 127 || theme.tint.A == 255, "{}", theme.tint.A);
+        assert_eq!((theme.accent.r, theme.accent.g, theme.accent.b), (1.0, 0.0, 0.2));
+        assert_eq!(theme.solid_tint(200).A, theme.tint.A.max(200));
+        assert_eq!(theme.solid_tint(0).A, theme.tint.A);
+    }
+}

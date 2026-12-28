@@ -411,3 +411,151 @@ pub fn open(path: &str) {
         );
     }
 }
+
+/// No test clicks a pin: that would open it.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::NowPlaying;
+    use crate::testing;
+
+    /// A dock of these pins in a window of a set size, at 96 DPI.
+    fn dock(pins: &[&str]) -> Dock {
+        let mut dock = Dock::new(testing::renderer()).unwrap();
+        dock.pins = pins
+            .iter()
+            .map(|path| Pin { path: path.to_string(), icon: Some(None) })
+            .collect();
+        dock.metrics = DockMetrics { icon: 48.0, gap: 8.0, pad: 10.0, magnify: 0.5 };
+        dock.window = (900.0, 92.0);
+        dock.glass.place(0, 0, 900, 92).unwrap();
+        dock
+    }
+
+    /// The middle of the resting icon at `at`.
+    fn icon(dock: &Dock, at: usize) -> (f32, f32) {
+        let slot = dock.areas().slots[at];
+        (slot.left + slot.size / 2.0, dock.baseline() - 4.0)
+    }
+
+    fn paths(dock: &Dock) -> Vec<&str> {
+        dock.pins.iter().map(|pin| pin.path.as_str()).collect()
+    }
+
+    fn song() -> NowPlaying {
+        NowPlaying {
+            app: "player".into(),
+            title: "song".into(),
+            artist: "someone".into(),
+            playing: true,
+            can_previous: true,
+            can_next: false,
+            art: Some(std::sync::Arc::new(testing::bmp(8, 8))),
+        }
+    }
+
+    #[test]
+    fn widgets_widen_the_panel_and_push_the_icons_aside() {
+        let mut dock = dock(&["a", "b"]);
+        let alone = dock.areas();
+        assert_eq!(alone.panel.x + alone.panel.w / 2.0, 450.0);
+        assert!(alone.media.is_none() && alone.stats.is_none());
+
+        dock.shown.want_stats = true;
+        let areas = dock.areas();
+        let added = widgets::STATS_WIDTH + dock.metrics.pad;
+        assert_eq!(areas.panel.w, alone.panel.w + added);
+        assert_eq!(dock.center(), 450.0 - added / 2.0);
+        let stats = areas.stats.unwrap();
+        assert!(areas.slots[1].left + areas.slots[1].size < stats.x);
+        assert_eq!(dock.click(stats.x + 1.0, stats.y + 1.0), Click::Stats);
+
+        dock.shown.want_media = true;
+        dock.shown.latest.playing = Some(song());
+        let media = dock.areas().media.unwrap();
+        assert!(media.x + media.w < dock.areas().slots[0].left);
+        let click = dock.click(media.x + 4.0, media.y + 4.0);
+        assert_eq!(click, Click::Media(widgets::Button::Open));
+        assert_eq!(dock.click(1.0, 1.0), Click::Done);
+    }
+
+    #[test]
+    fn the_pointer_finds_the_icon_under_it() {
+        let dock = dock(&["a", "b", "c"]);
+        let (x, y) = icon(&dock, 1);
+        assert_eq!(dock.pin_at(x, y).map(|pin| pin.path.as_str()), Some("b"));
+        assert!(dock.pin_at(x, 2.0).is_none());
+        assert!(dock.pin_at(1.0, y).is_none());
+    }
+
+    #[test]
+    fn a_pin_dragged_along_takes_the_others_place() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut dock = dock(&["a", "b", "c"]);
+        let ((x, y), (to, _)) = (icon(&dock, 0), icon(&dock, 2));
+
+        dock.press(x, y);
+        dock.pointer_moved(to, y, renderer, &theme).unwrap();
+        assert_eq!(paths(&dock), ["b", "c", "a"]);
+        assert_eq!(dock.release(), Some(vec!["b".into(), "c".into(), "a".into()]));
+    }
+
+    #[test]
+    fn a_press_that_stays_put_is_a_click_and_a_lost_drag_is_told() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut dock = dock(&["a", "b"]);
+        let (x, y) = icon(&dock, 0);
+
+        dock.press(x, y);
+        assert_eq!(dock.release(), None);
+        dock.press(x, y);
+        assert!(!dock.cancel_drag());
+        dock.press(x, y);
+        dock.pointer_moved(x + 20.0, y, renderer, &theme).unwrap();
+        assert!(dock.cancel_drag());
+        assert_eq!(paths(&dock), ["a", "b"]);
+    }
+
+    #[test]
+    fn magnifying_settles_and_stops() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut dock = dock(&["a", "b"]);
+        dock.shown.want_stats = true;
+        dock.shown.want_media = true;
+        dock.shown.latest.playing = Some(song());
+        let (x, y) = icon(&dock, 0);
+
+        dock.pointer_moved(x, y, renderer, &theme).unwrap();
+        for _ in 0..500 {
+            if dock.last_tick.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            dock.timer(ANIMATION_TIMER, renderer, &theme).unwrap();
+        }
+        assert!(dock.last_tick.is_none() && dock.hover.value == 1.0);
+        assert!(dock.areas().slots[0].size > 60.0);
+        dock.pointer_left();
+        assert_eq!(dock.hover.target, 0.0);
+    }
+
+    #[test]
+    fn settings_drop_missing_pins_and_scale_the_icons() {
+        let folder = testing::Folder::new();
+        let there = folder.file("tool.txt", "");
+        let config = Config {
+            pins: vec![there.clone(), "C:\\no\\such\\tool.exe".into()],
+            icon_size: 64.0,
+            magnification: 0.25,
+            ..Config::default()
+        };
+        let mut dock = dock(&[]);
+        dock.configure(&config, &crate::theme::current(&config)).unwrap();
+        assert_eq!(paths(&dock), [there.as_str()]);
+        assert_eq!(dock.metrics.icon, 64.0 * dock.scale);
+        assert_eq!(dock.metrics.magnify, 0.25);
+    }
+}

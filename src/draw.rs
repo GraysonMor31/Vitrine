@@ -140,3 +140,48 @@ pub fn fill(    target: &ID2D1RenderTarget,
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
+
+    use super::*;
+    use crate::testing;
+
+    #[test]
+    fn fading_scales_only_the_opacity() {
+        let color = D2D1_COLOR_F { r: 0.2, g: 0.4, b: 0.6, a: 0.8 };
+        let faded = fade(color, 0.5);
+        assert_eq!((faded.r, faded.g, faded.b, faded.a), (0.2, 0.4, 0.6, 0.4));
+    }
+
+    #[test]
+    fn longer_words_are_wider() {
+        let dwrite = testing::dwrite();
+        let style = font(&dwrite, 14.0, DWRITE_FONT_WEIGHT_NORMAL).unwrap();
+        // Measured from the left, as every caller does: a centred line in a box
+        // with no edge has no width DirectWrite can work out.
+        unsafe { style.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) }.unwrap();
+        let width = |words| text_width(&dwrite, words, &style).unwrap();
+        assert_eq!(width(""), 0.0);
+        assert!(width("Vitrine") > width("Vit"));
+        // Trailing spaces count, so a caret can sit after them.
+        assert!(width("a ") > width("a"));
+        symbols(&dwrite, 12.0).unwrap();
+        single_line(&dwrite, &style).unwrap();
+    }
+
+    #[test]
+    fn words_and_shapes_are_drawn() {
+        let dwrite = testing::dwrite();
+        let wic = testing::wic();
+        let canvas = testing::canvas(&wic, 100, 40);
+        let area = Bounds { x: 0.0, y: 0.0, w: 100.0, h: 40.0 };
+        let color = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let style = font(&dwrite, 14.0, DWRITE_FONT_WEIGHT_NORMAL).unwrap();
+        fill(&canvas, area, 8.0, color).unwrap();
+        text(&canvas, "words", &style, area, color).unwrap();
+        colored(&canvas, "\u{26C5}", &style, area, color).unwrap();
+        unsafe { canvas.EndDraw(None, None) }.unwrap();
+    }
+}

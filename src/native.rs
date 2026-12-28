@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
 };
@@ -17,10 +17,11 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
+    FindWindowExW, GetWindowThreadProcessId, IsWindowVisible, PostThreadMessageW, ShowWindow,
+    SW_HIDE, SW_SHOWNA, WM_QUIT,
 };
 
-use crate::windows_list;
+use crate::{win, windows_list};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -159,12 +160,55 @@ fn spawn(args: &[&str]) -> std::io::Result<()> {
         .map(drop)
 }
 
+fn is_vitrine(program: &str) -> bool {
+    let name = program.rsplit('\\').next().unwrap_or_default();
+    name.eq_ignore_ascii_case("vitrine.exe")
+}
+
+/// The running Vitrine, as its process and the thread its windows belong to.
+fn running() -> Option<(u32, u32)> {
+    let mut after = None;
+    while let Ok(hwnd) = unsafe { FindWindowExW(None, after, win::CLASS, PCWSTR::null()) } {
+        let mut process = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
+        if process != std::process::id() && is_vitrine(&windows_list::program(process)) {
+            return Some((process, thread));
+        }
+        after = Some(hwnd);
+    }
+    None
+}
+
+/// Asks the running Vitrine to close, as its own Quit does, and waits for it.
+/// The installer needs this before it can replace or remove the program.
+/// Returns whether none is left running.
+fn quit() -> bool {
+    let Some((process, thread)) = running() else { return true };
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process) }) else {
+        return false;
+    };
+    let gone = unsafe {
+        let asked = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok();
+        let gone = asked && WaitForSingleObject(handle, 15_000) == WAIT_OBJECT_0;
+        let _ = CloseHandle(handle);
+        gone
+    };
+    // Its guard leaves just after it, and holds the program file until then.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    gone
+}
+
 /// Handles the helper command lines. Returns `true` if this process was one of
 /// them and should now exit.
 pub fn run_helper(args: &[String]) -> bool {
     let owner = || args.get(1).and_then(|a| a.parse::<u32>().ok());
     match args.first().map(String::as_str) {
         Some("--restore") => restore(),
+        Some("--quit") => {
+            if !quit() {
+                std::process::exit(1);
+            }
+        }
         // Exits at once, so the guard is not in the main process's tree and
         // "End task" on Vitrine does not take it down too.
         Some("--guard-launch") => {
@@ -209,5 +253,26 @@ mod tests {
         assert_eq!(Saved::parse(""), None);
         assert_eq!(Saved::parse("12"), None);
         assert_eq!(Saved::parse("a b"), None);
+    }
+
+    #[test]
+    fn only_vitrine_itself_is_asked_to_quit() {
+        assert!(is_vitrine("C:\\Program Files\\Vitrine\\Vitrine.EXE"));
+        assert!(is_vitrine("vitrine.exe"));
+        assert!(!is_vitrine("C:\\x\\vitrine-0f3a.exe"));
+        assert!(!is_vitrine("C:\\vitrine.exe\\other.exe"));
+        assert!(!is_vitrine(""));
+    }
+
+    /// `--restore` and `--quit` are not tried: they would act on the real
+    /// taskbar and on the Vitrine that is running.
+    #[test]
+    fn only_helper_command_lines_are_taken_over() {
+        let args = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(!run_helper(&args(&[])));
+        assert!(!run_helper(&args(&["--unknown"])));
+        // Without a process to watch there is nothing to do.
+        assert!(run_helper(&args(&["--guard"])));
+        assert!(run_helper(&args(&["--guard-launch", "not-a-number"])));
     }
 }

@@ -19,7 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const CLASS: PCWSTR = w!("Vitrine.Overlay");
+/// The class of every window of Vitrine's.
+pub const CLASS: PCWSTR = w!("Vitrine.Overlay");
 
 fn instance() -> Result<HINSTANCE> {
     Ok(unsafe { GetModuleHandleW(None)? }.into())
@@ -194,5 +195,42 @@ pub fn foreground_fills_screen() -> bool {
             && window.top <= screen.top
             && window.right >= screen.right
             && window.bottom >= screen.bottom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+
+    #[test]
+    fn mouse_positions_are_signed() {
+        let packed = |x: i16, y: i16| LPARAM(((y as u16 as isize) << 16) | x as u16 as isize);
+        assert_eq!(pointer(packed(10, 20)), (10.0, 20.0));
+        // Left of or above the window, as during a drag.
+        assert_eq!(pointer(packed(-5, -300)), (-5.0, -300.0));
+    }
+
+    #[test]
+    fn a_panel_takes_focus_only_when_allowed() {
+        testing::renderer();
+        let overlay = create_overlay(w!("Vitrine test")).unwrap();
+        let never = || unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0;
+        assert_ne!(never(), 0);
+        set_activatable(overlay, true);
+        assert_eq!(never(), 0);
+        set_activatable(overlay, false);
+        assert_ne!(never(), 0);
+
+        for window in [create_popup(w!("a")).unwrap(), create_window(w!("b")).unwrap()] {
+            let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+            assert_eq!(style & WS_EX_NOACTIVATE.0, 0);
+        }
+    }
+
+    #[test]
+    fn the_work_area_has_room_in_it() {
+        let area = work_area().unwrap();
+        assert!(area.right > area.left && area.bottom > area.top);
     }
 }

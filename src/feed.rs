@@ -108,3 +108,28 @@ impl Feed {
         let _ = self.asks.send(Ask::Want { stats, media });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_read_until_it_is_wanted() {
+        let feed = Feed::start(HWND::default());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(feed.latest() == Snapshot::default());
+    }
+
+    #[test]
+    fn wanted_figures_arrive() {
+        let feed = Feed::start(HWND::default());
+        feed.want(true, false);
+        let started = Instant::now();
+        while feed.latest().sample == 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "no figures");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let latest = feed.latest();
+        assert!(latest.stats.memory_total > 0 && latest.playing.is_none());
+    }
+}

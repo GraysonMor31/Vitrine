@@ -551,6 +551,44 @@ mod tests {
     }
 
     #[test]
+    fn island_settings_write_lines_that_read_back() {
+        let changes = [
+            Setting::Stats(false),
+            Setting::Media(false),
+            Setting::IslandTabs(false),
+            Setting::WeatherCity("Portland, Maine".to_string()),
+            Setting::WeatherUnits(Units::Fahrenheit),
+            Setting::FocusMinutes(50),
+            Setting::BreakMinutes(15),
+        ];
+        let mut text = DEFAULT_TEXT.to_string();
+        let mut expected = parse(DEFAULT_TEXT);
+        for change in &changes {
+            let (key, value) = change.line();
+            text = set_value(&text, key, &value);
+            change.apply(&mut expected);
+        }
+        assert_eq!(format!("{:?}", parse(&text)), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn files_from_other_editors_are_read() {
+        let text = "\u{feff}theme = light\r\n pin = \"C:\\a b.exe\" \r\nwallpaper_folder = \"D:\\p\"\r\n";
+        let config = parse(text);
+        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.pins, ["C:\\a b.exe"]);
+        assert_eq!(config.wallpaper_folder.as_deref(), Some("D:\\p"));
+    }
+
+    #[test]
+    fn minutes_are_kept_in_range() {
+        let config = parse("focus_minutes = 0\nbreak_minutes = 1000");
+        assert_eq!((config.focus_minutes, config.break_minutes), (1, 180));
+        let config = parse("focus_minutes = soon\nbreak_minutes = -5");
+        assert_eq!((config.focus_minutes, config.break_minutes), (25, 5));
+    }
+
+    #[test]
     fn expands_known_variables_only() {
         let lookup = |name: &str| (name == "A").then(|| "x".to_string());
         assert_eq!(expand_env("%A%\\%B%\\100%", lookup), "x\\%B%\\100%");

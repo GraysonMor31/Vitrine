@@ -117,3 +117,47 @@ impl Lines {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+
+    fn lines(words: &str, width: f32, wrap: bool) -> Lines {
+        Lines::new(&testing::dwrite(), words, 14.0, width, wrap).unwrap()
+    }
+
+    #[test]
+    fn wrapped_words_take_more_than_one_line() {
+        let words = "several words that cannot fit across a narrow box";
+        let one = lines(words, 100.0, false).height();
+        assert!(lines(words, 100.0, true).height() > one * 2.0);
+        assert!((lines("two\nlines", 1000.0, false).height() - one * 2.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_click_finds_the_position_the_caret_was_drawn_at() {
+        let box_ = lines("hello", 1000.0, false);
+        assert_eq!(box_.caret(0).x, 0.0);
+        for at in 0..=5 {
+            let caret = box_.caret(at);
+            assert_eq!(box_.at(caret.x + 0.1, caret.h / 2.0), at);
+        }
+        // Past the end of the words is the end of them.
+        assert_eq!(box_.at(900.0, 5.0), 5);
+    }
+
+    #[test]
+    fn only_a_selection_is_highlighted() {
+        let box_ = lines("one\ntwo", 1000.0, false);
+        assert!(box_.highlight(2, 2).is_empty());
+        assert_eq!(box_.highlight(0, 3).len(), 1);
+        assert!(box_.highlight(1, 6).len() >= 2);
+
+        let wic = testing::wic();
+        let canvas = testing::canvas(&wic, 100, 40);
+        let color = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        box_.draw(&canvas, (0.0, 0.0), color, Some(((1, 6), color))).unwrap();
+        unsafe { canvas.EndDraw(None, None) }.unwrap();
+    }
+}

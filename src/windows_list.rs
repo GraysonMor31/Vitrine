@@ -227,6 +227,13 @@ mod tests {
         assert!(!super::is_player("Spotify.exe", &edge));
         assert!(!super::is_player("", &window("", None)));
     }
+    #[test]
+    fn a_process_knows_its_program() {
+        let own = std::env::current_exe().unwrap();
+        assert!(super::program(std::process::id()).eq_ignore_ascii_case(&own.to_string_lossy()));
+        assert_eq!(super::program(0), "");
+    }
+
     /// Changes nothing. Run with `-- --ignored --nocapture` to see which
     /// windows would get a button.
     #[test]

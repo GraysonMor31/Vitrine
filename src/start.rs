@@ -931,3 +931,287 @@ impl Painter<'_> {
         Ok(())
     }
 }
+
+/// The menu is never opened, so it takes no keyboard and paints nothing unless a
+/// test asks, and nothing is ever launched.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+
+    fn path(name: &str) -> String {
+        format!("shell:AppsFolder\\{name}")
+    }
+
+    fn app(name: &str) -> App {
+        App { name: name.into(), path: path(name), target: None }
+    }
+
+    /// Three apps: Chrome pinned, and Doom and Quake in a group of games.
+    fn menu() -> (StartMenu, &'static Renderer, Theme) {
+        let renderer = testing::renderer();
+        let mut menu = StartMenu::new(renderer).unwrap();
+        menu.size = (WIDTH, HEIGHT);
+        menu.apps = vec![app("Chrome"), app("Doom"), app("Quake")];
+        menu.pins = vec![path("Chrome")];
+        menu.members = vec![("Games".into(), vec![path("Doom"), path("Quake")])];
+        menu.arrange();
+        (menu, renderer, crate::theme::current(&Config::default()))
+    }
+
+    fn middle(menu: &StartMenu, index: usize) -> (f32, f32) {
+        let layout = menu.layout();
+        let area = layout.on_screen(layout.items[index], menu.scroll);
+        (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    }
+
+    fn names(menu: &StartMenu) -> Vec<String> {
+        menu.items()
+            .into_iter()
+            .map(|item| match item {
+                Item::App(app) => app.name.clone(),
+                Item::Group(group) => format!("[{}]", group.name),
+            })
+            .collect()
+    }
+
+    fn type_in(menu: &mut StartMenu, words: &str, renderer: &Renderer, theme: &Theme) {
+        for unit in words.encode_utf16() {
+            menu.character(unit, renderer, theme).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_front_page_has_pins_then_groups_then_everything() {
+        let (menu, ..) = menu();
+        assert_eq!(menu.headings(), ["Pinned", "Groups", "All apps"]);
+        assert_eq!(names(&menu), ["Chrome", "[Games]", "Chrome", "Doom", "Quake"]);
+        assert_eq!(menu.shape(), ([1, 1], Some(3)));
+        assert_eq!(menu.selected, None);
+    }
+
+    #[test]
+    fn a_group_with_nothing_installed_is_left_out() {
+        let (mut menu, ..) = menu();
+        menu.members = vec![("Gone".into(), vec![path("Uninstalled")])];
+        menu.pins.clear();
+        menu.arrange();
+        assert_eq!(menu.headings(), ["All apps"]);
+    }
+
+    #[test]
+    fn typing_searches_and_enter_opens_the_first_found() {
+        let (mut menu, renderer, theme) = menu();
+        type_in(&mut menu, "do", renderer, &theme);
+        assert_eq!(menu.headings(), ["Results"]);
+        assert_eq!(names(&menu), ["Doom"]);
+        assert_eq!(menu.selected, Some(0));
+        let reply = menu.key(VK_RETURN, renderer, &theme).unwrap();
+        assert_eq!(reply, Reply::Open(path("Doom")));
+
+        type_in(&mut menu, "zz", renderer, &theme);
+        assert_eq!(menu.headings(), ["No apps found"]);
+        assert_eq!(menu.key(VK_RETURN, renderer, &theme).unwrap(), Reply::Stay);
+        assert_eq!(menu.key(VK_ESCAPE, renderer, &theme).unwrap(), Reply::Dismiss);
+    }
+
+    #[test]
+    fn what_is_typed_is_kept_sensible() {
+        let (mut menu, renderer, theme) = menu();
+        type_in(&mut menu, " a😀\tb", renderer, &theme);
+        assert_eq!(menu.query, "a😀b");
+        type_in(&mut menu, "\u{8}", renderer, &theme);
+        assert_eq!(menu.query, "a😀");
+        type_in(&mut menu, "\u{7f}", renderer, &theme);
+        assert_eq!(menu.query, "");
+        type_in(&mut menu, &"x".repeat(TEXT_LIMIT + 10), renderer, &theme);
+        assert_eq!(menu.query.len(), TEXT_LIMIT);
+    }
+
+    #[test]
+    fn a_group_is_entered_and_left() {
+        let (mut menu, renderer, theme) = menu();
+        let (x, y) = middle(&menu, 1);
+        assert!(matches!(menu.subject_at(x, y), Some(Subject::Group(name)) if name == "Games"));
+        assert_eq!(menu.release(x, y, renderer, &theme).unwrap(), Reply::Stay);
+        assert_eq!(menu.folder(), Some("Games"));
+        assert_eq!(names(&menu), ["Doom", "Quake"]);
+        assert_eq!(menu.headings(), ["‹   Games"]);
+
+        // Escape goes back to the group's own tile.
+        assert_eq!(menu.key(VK_ESCAPE, renderer, &theme).unwrap(), Reply::Stay);
+        assert_eq!((menu.folder(), menu.selected), (None, Some(1)));
+
+        // So does backspace with nothing typed, and a click on the heading.
+        menu.enter("Games".into());
+        type_in(&mut menu, "\u{8}", renderer, &theme);
+        assert_eq!(menu.folder(), None);
+        menu.enter("Games".into());
+        let layout = menu.layout();
+        let heading = layout.on_screen(layout.headings[0], 0.0);
+        menu.release(heading.x + 4.0, heading.y + 4.0, renderer, &theme).unwrap();
+        assert_eq!(menu.folder(), None);
+    }
+
+    #[test]
+    fn a_click_on_an_app_opens_it() {
+        let (mut menu, renderer, theme) = menu();
+        let (x, y) = middle(&menu, 0);
+        assert!(matches!(menu.subject_at(x, y), Some(Subject::App(app)) if app.name == "Chrome"));
+        menu.press(x, y);
+        let reply = menu.release(x, y, renderer, &theme).unwrap();
+        assert_eq!(reply, Reply::Open(path("Chrome")));
+        assert!(menu.subject_at(1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn arrows_move_the_selection() {
+        let (mut menu, renderer, theme) = menu();
+        menu.key(VK_DOWN, renderer, &theme).unwrap();
+        assert_eq!(menu.selected, Some(0));
+        menu.key(VK_DOWN, renderer, &theme).unwrap();
+        assert_eq!(menu.selected, Some(1));
+        menu.key(VK_UP, renderer, &theme).unwrap();
+        assert_eq!(menu.selected, Some(0));
+        menu.pointer_left(renderer, &theme).unwrap();
+        // Only an open menu forgets what was pointed at.
+        assert_eq!(menu.selected, Some(0));
+    }
+
+    #[test]
+    fn a_new_group_is_named_in_the_search_box() {
+        let (mut menu, renderer, theme) = menu();
+        menu.start_naming(Naming::New(path("Chrome")), renderer, &theme).unwrap();
+        assert_eq!(menu.key(VK_RETURN, renderer, &theme).unwrap(), Reply::Stay);
+        assert!(menu.naming.is_some() && menu.subject_at(100.0, 120.0).is_none());
+
+        // The bar divides a name from a path in the settings, so it is refused.
+        type_in(&mut menu, " Web | stuff ", renderer, &theme);
+        let reply = menu.key(VK_RETURN, renderer, &theme).unwrap();
+        let change = Change::NewGroup { name: "Web  stuff".into(), path: path("Chrome") };
+        assert_eq!(reply, Reply::Change(change));
+        assert!(menu.naming.is_none() && menu.query.is_empty());
+    }
+
+    #[test]
+    fn renaming_starts_from_the_old_name_and_can_be_given_up() {
+        let (mut menu, renderer, theme) = menu();
+        menu.enter("Games".into());
+        menu.start_naming(Naming::Rename("Games".into()), renderer, &theme).unwrap();
+        type_in(&mut menu, "!", renderer, &theme);
+        let reply = menu.key(VK_RETURN, renderer, &theme).unwrap();
+        let change = Change::RenameGroup { from: "Games".into(), to: "Games!".into() };
+        assert_eq!(reply, Reply::Change(change));
+        // The group on show is followed to its new name.
+        assert_eq!(menu.folder.as_deref(), Some("Games!"));
+
+        menu.start_naming(Naming::Rename("Games".into()), renderer, &theme).unwrap();
+        menu.key(VK_ESCAPE, renderer, &theme).unwrap();
+        assert!(menu.naming.is_none());
+        menu.start_naming(Naming::Rename("Games".into()), renderer, &theme).unwrap();
+        menu.release(1.0, 1.0, renderer, &theme).unwrap();
+        assert!(menu.naming.is_none());
+    }
+
+    fn drag(menu: &mut StartMenu, from: usize, to: usize, renderer: &Renderer, theme: &Theme) {
+        let ((x, y), (to_x, to_y)) = (middle(menu, from), middle(menu, to));
+        menu.press(x, y);
+        menu.pointer_moved(to_x, to_y, renderer, theme).unwrap();
+    }
+
+    #[test]
+    fn dragging_saves_the_new_order_of_pins_groups_and_members() {
+        let (mut menu, renderer, theme) = menu();
+        menu.pins = vec![path("Chrome"), path("Doom")];
+        menu.members.push(("Work".into(), vec![path("Chrome")]));
+        menu.arrange();
+
+        drag(&mut menu, 0, 1, renderer, &theme);
+        let reply = menu.release(0.0, 0.0, renderer, &theme).unwrap();
+        let pins = Change::ReorderPins(vec![path("Doom"), path("Chrome")]);
+        assert_eq!(reply, Reply::Change(pins));
+
+        drag(&mut menu, 2, 3, renderer, &theme);
+        let reply = menu.release(0.0, 0.0, renderer, &theme).unwrap();
+        let groups = Change::ReorderGroups(vec!["Work".into(), "Games".into()]);
+        assert_eq!(reply, Reply::Change(groups));
+
+        menu.enter("Games".into());
+        drag(&mut menu, 1, 0, renderer, &theme);
+        let reply = menu.release(0.0, 0.0, renderer, &theme).unwrap();
+        let members = Change::ReorderMembers {
+            group: "Games".into(),
+            paths: vec![path("Quake"), path("Doom")],
+        };
+        assert_eq!(reply, Reply::Change(members));
+    }
+
+    #[test]
+    fn a_drag_is_undone_by_escape_or_losing_the_mouse() {
+        let (mut menu, renderer, theme) = menu();
+        menu.pins = vec![path("Chrome"), path("Doom")];
+        menu.arrange();
+        let first = |menu: &StartMenu| names(menu)[0].clone();
+
+        drag(&mut menu, 0, 1, renderer, &theme);
+        assert_eq!(first(&menu), "Doom");
+        assert_eq!(menu.key(VK_ESCAPE, renderer, &theme).unwrap(), Reply::Stay);
+        assert_eq!(first(&menu), "Chrome");
+        // Nothing left to save.
+        assert_eq!(menu.release(0.0, 0.0, renderer, &theme).unwrap(), Reply::Stay);
+
+        drag(&mut menu, 0, 1, renderer, &theme);
+        menu.cancel_drag(renderer, &theme).unwrap();
+        assert_eq!(first(&menu), "Chrome");
+    }
+
+    #[test]
+    fn the_list_of_all_apps_and_search_results_are_not_dragged() {
+        let (mut menu, renderer, theme) = menu();
+        let (x, y) = middle(&menu, 3);
+        menu.press(x, y);
+        assert!(menu.drag.is_none());
+        type_in(&mut menu, "c", renderer, &theme);
+        let (x, y) = middle(&menu, 0);
+        menu.press(x, y);
+        assert!(menu.drag.is_none());
+    }
+
+    #[test]
+    fn the_wheel_stops_at_both_ends() {
+        let (mut menu, renderer, theme) = menu();
+        menu.apps = (0..60).map(|at| app(&format!("App {at}"))).collect();
+        menu.arrange();
+        menu.wheel(-1.0, renderer, &theme).unwrap();
+        assert_eq!(menu.scroll, 108.0);
+        menu.wheel(-1000.0, renderer, &theme).unwrap();
+        assert_eq!(menu.scroll, menu.layout().max_scroll());
+        menu.wheel(1000.0, renderer, &theme).unwrap();
+        assert_eq!(menu.scroll, 0.0);
+    }
+
+    #[test]
+    fn a_closed_menu_stays_closed() {
+        let (mut menu, renderer, theme) = menu();
+        menu.close().unwrap();
+        menu.dismiss().unwrap();
+        menu.refresh_apps(renderer, &theme).unwrap();
+        menu.update(&Config::default(), renderer, &theme).unwrap();
+        assert!(!menu.open);
+        assert_eq!(menu.apps.len(), 3);
+    }
+
+    #[test]
+    fn the_menu_paints_pins_groups_and_results() {
+        let (mut menu, renderer, theme) = menu();
+        menu.glass.place(0, 0, WIDTH as i32, HEIGHT as i32).unwrap();
+        // Painted, but the window is never shown.
+        menu.open = true;
+        menu.render(renderer, &theme).unwrap();
+        menu.enter("Games".into());
+        menu.render(renderer, &theme).unwrap();
+        type_in(&mut menu, "nothing like it", renderer, &theme);
+        menu.close().unwrap();
+        assert!(!menu.open && menu.icons.is_empty());
+    }
+}

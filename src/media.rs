@@ -130,6 +130,27 @@ impl Media {
 mod tests {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
+    use super::*;
+
+    /// A cover is compared by which picture it is, not byte by byte.
+    #[test]
+    fn a_new_cover_or_state_is_a_change() {
+        let now = NowPlaying {
+            app: "player".into(),
+            title: "song".into(),
+            artist: "someone".into(),
+            playing: true,
+            can_previous: true,
+            can_next: true,
+            art: Some(Arc::new(vec![1, 2, 3])),
+        };
+        assert_eq!(now, now.clone());
+        assert_ne!(now, NowPlaying { art: Some(Arc::new(vec![1, 2, 3])), ..now.clone() });
+        assert_ne!(now, NowPlaying { art: None, ..now.clone() });
+        assert_ne!(now, NowPlaying { playing: false, ..now.clone() });
+        assert_ne!(now, NowPlaying { title: "next".into(), ..now.clone() });
+    }
+
     /// Changes nothing. Run with `-- --ignored --nocapture`.
     #[test]
     #[ignore = "reads what is playing"]

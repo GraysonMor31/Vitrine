@@ -28,6 +28,8 @@ mod spring;
 mod start;
 mod stats;
 mod taskbar;
+#[cfg(test)]
+mod testing;
 mod textbox;
 mod theme;
 mod todo;
@@ -53,8 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 fn main() {
-    // `--restore` and the guard run alongside the main instance, so they are
-    // dealt with before the single-instance check.
+    // `--restore`, `--quit` and the guard run alongside the main instance, so
+    // they are dealt with before the single-instance check.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if native::run_helper(&args) {
         return;

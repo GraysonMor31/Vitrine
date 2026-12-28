@@ -93,6 +93,15 @@ impl Drop for Panel<'_> {
     }
 }
 
+/// The next row that can be chosen from `from`, going `down` or up and around.
+fn next_row(items: &[MenuItem], from: Option<usize>, down: bool) -> Option<usize> {
+    let count = items.len();
+    let start = from.unwrap_or(if down { count.wrapping_sub(1) } else { 0 });
+    (1..=count)
+        .map(|by| (start + if down { by } else { count - by }) % count)
+        .find(|&at| !matches!(items[at], MenuItem::Separator))
+}
+
 fn label_style(renderer: &Renderer, scale: f32) -> Result<IDWriteTextFormat> {
     let style = font(&renderer.dwrite, 13.0 * scale, DWRITE_FONT_WEIGHT_NORMAL)?;
     single_line(&renderer.dwrite, &style)?;
@@ -157,13 +166,8 @@ impl<'a> Panel<'a> {
         Ok(())
     }
 
-    /// The next row that can be chosen, going `down` or up and around.
     fn step(&self, down: bool) -> Option<usize> {
-        let count = self.items.len();
-        let start = self.hover.unwrap_or(if down { count.wrapping_sub(1) } else { 0 });
-        (1..=count)
-            .map(|by| (start + if down { by } else { count - by }) % count)
-            .find(|&at| !matches!(self.items[at], MenuItem::Separator))
+        next_row(self.items, self.hover, down)
     }
 
     fn render(&self, renderer: &Renderer, theme: &Theme) -> Result<()> {
@@ -429,4 +433,66 @@ pub fn show(
         let _ = ReleaseCapture();
     }
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+
+    fn rows() -> Vec<MenuItem> {
+        vec![
+            MenuItem::entry(PIN, "Pin"),
+            MenuItem::Separator,
+            MenuItem::checked(TASKBAR, "Use Vitrine taskbar", true),
+            MenuItem::Submenu { label: "Groups".into(), items: Vec::new() },
+        ]
+    }
+
+    #[test]
+    fn arrows_skip_separators_and_go_round() {
+        let rows = rows();
+        assert_eq!(next_row(&rows, None, true), Some(0));
+        assert_eq!(next_row(&rows, None, false), Some(3));
+        assert_eq!(next_row(&rows, Some(0), true), Some(2));
+        assert_eq!(next_row(&rows, Some(2), false), Some(0));
+        assert_eq!(next_row(&rows, Some(3), true), Some(0));
+        assert_eq!(next_row(&rows, Some(0), false), Some(3));
+        assert_eq!(next_row(&[], None, true), None);
+        assert_eq!(next_row(&[MenuItem::Separator], None, false), None);
+    }
+
+    #[test]
+    fn rows_are_labelled_and_ticked_as_made() {
+        let rows = rows();
+        let labels: Vec<&str> = rows.iter().map(MenuItem::label).collect();
+        assert_eq!(labels, ["Pin", "", "Use Vitrine taskbar", "Groups"]);
+        assert!(matches!(rows[0], MenuItem::Entry { id: PIN, checked: false, .. }));
+        assert!(matches!(rows[2], MenuItem::Entry { id: TASKBAR, checked: true, .. }));
+    }
+
+    #[test]
+    fn a_panel_finds_the_row_under_the_pointer() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&crate::config::Config::default());
+        let rows = rows();
+        let mut panel = Panel {
+            glass: Glass::new(renderer, w!("Vitrine Menu")).unwrap(),
+            items: &rows,
+            layout: MenuLayout::new(&[false, true, false, false], 100.0, 1.0),
+            frame: Bounds { x: 500.0, y: 300.0, w: 208.0, h: 117.0 },
+            scale: 1.0,
+            hover: None,
+        };
+        let at = |y| POINT { x: 520, y };
+        assert!(panel.contains(at(310)) && !panel.contains(at(299)));
+        assert_eq!(panel.row_at(at(310)), Some(0));
+        // The separator cannot be chosen.
+        assert_eq!(panel.row_at(at(342)), None);
+        assert_eq!(panel.row_at(at(355)), Some(2));
+
+        panel.set_hover(panel.row_at(at(355)), renderer, &theme).unwrap();
+        assert_eq!(panel.hover, Some(2));
+        assert_eq!(panel.step(true), Some(3));
+    }
 }

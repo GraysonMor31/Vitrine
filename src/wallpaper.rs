@@ -187,6 +187,37 @@ pub fn pictures_folder() -> String {
 mod tests {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
+    use super::*;
+    use crate::testing::Folder;
+
+    #[test]
+    fn each_fit_has_its_own_name_and_position() {
+        for (at, fit) in Fit::ALL.into_iter().enumerate() {
+            for other in &Fit::ALL[at + 1..] {
+                assert_ne!(fit.label(), other.label());
+                assert_ne!(fit.position(), other.position());
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_are_listed_by_name_one_folder_deep() {
+        let folder = Folder::new();
+        let root = folder.path();
+        std::fs::create_dir_all(root.join("more").join("deeper")).unwrap();
+        for name in ["b.PNG", "a.jpg", "notes.txt", "more/c.webp", "more/deeper/d.jpg"] {
+            folder.file(name, "");
+        }
+        let found: Vec<String> = pictures(&root.to_string_lossy())
+            .iter()
+            .map(|path| {
+                Path::new(path).file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_eq!(found, ["a.jpg", "b.PNG", "c.webp"]);
+        assert!(pictures("C:\\no\\such\\folder").is_empty());
+    }
+
     #[test]
     #[ignore = "reads the live desktop"]
     fn read_wallpaper_state() {

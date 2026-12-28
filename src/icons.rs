@@ -146,3 +146,48 @@ fn image(
         target.CreateBitmapFromWicBitmap(&converter, None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+
+    fn side(bitmap: &ID2D1Bitmap) -> (u32, u32) {
+        let size = unsafe { bitmap.GetPixelSize() };
+        (size.width, size.height)
+    }
+
+    #[test]
+    fn a_cover_is_cut_square_at_the_size_asked() {
+        let wic = testing::wic();
+        let canvas = testing::canvas(&wic, 64, 64);
+        let cover = square(&canvas, &wic, &testing::bmp(40, 20), 32).unwrap();
+        assert_eq!(side(&cover), (32, 32));
+        assert!(square(&canvas, &wic, b"not a picture", 32).is_err());
+        assert!(square(&canvas, &wic, &[], 32).is_err());
+    }
+
+    #[test]
+    fn a_picture_is_read_no_larger_than_needed() {
+        let folder = testing::Folder::new();
+        let path = folder.file("wide.bmp", testing::bmp(400, 200));
+        let wic = testing::wic();
+        let canvas = testing::canvas(&wic, 64, 64);
+        // Just covering the box, in the picture's own shape.
+        let read = decode(&canvas, &wic, &path, SIZE { cx: 100, cy: 100 }).unwrap();
+        assert_eq!(side(&read), (200, 100));
+        // Never scaled up.
+        let read = decode(&canvas, &wic, &path, SIZE { cx: 800, cy: 800 }).unwrap();
+        assert_eq!(side(&read), (400, 200));
+    }
+
+    #[test]
+    fn a_file_has_an_icon_and_nothing_has_none() {
+        let wic = testing::wic();
+        let canvas = testing::canvas(&wic, 64, 64);
+        let folder = testing::Folder::new();
+        let path = folder.file("words.txt", "words");
+        load(&canvas, &wic, &path, 32).unwrap();
+        assert!(load(&canvas, &wic, "C:\\no\\such\\file.exe", 32).is_err());
+    }
+}

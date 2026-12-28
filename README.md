@@ -4,6 +4,21 @@ A small glass shell for Windows 11, written in Rust: a dock, a dynamic island,
 a taskbar, a Start menu and settings for colors and wallpaper.
 Fast local file search is still to come.
 
+## Install
+
+Download `Vitrine-Setup-<version>.exe` from the
+[latest release](https://github.com/GraysonMor31/Vitrine/releases/latest) and run
+it. It needs Windows 11, installs for your account only and asks for no
+administrator rights. You can have it start Vitrine when you sign in.
+
+The installer is not code-signed, so Windows SmartScreen may warn about it:
+choose **More info**, then **Run anyway**. Each release carries a `.sha256` file
+to compare with `Get-FileHash`.
+
+To upgrade, run the newer installer; it closes the running copy first. Uninstall
+from Settings, Apps, Installed apps. That restores the Windows taskbar and keeps
+your settings, to-dos and notes in `%APPDATA%\Vitrine`.
+
 ## Build (from WSL or Linux)
 
 Set up once. The first line assumes Ubuntu or Debian; use your own package
@@ -29,6 +44,37 @@ The exe is `target/x86_64-pc-windows-msvc/release/vitrine.exe`. A plain
 
 On Windows with Rust and the Visual Studio C++ tools, `cargo build --release`
 and `cargo test` work as usual.
+
+### Tests
+
+Most tests are plain logic. The ones for the panels build real windows, which
+stay hidden, so they need a Windows desktop. None of them touches your taskbar,
+settings, clipboard or network. Tests marked `ignored` read the live machine; run
+them with `-- --ignored --nocapture`.
+
+### The installer
+
+It is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php), on Windows,
+after a release build made with `--target x86_64-pc-windows-msvc`:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.1.0 installer\vitrine.iss
+```
+
+The setup program lands in `dist\`.
+
+### Releasing
+
+GitHub Actions checks, tests and builds every pull request and every push to
+`main`, and installs and uninstalls the result on the runner. To publish a
+release:
+
+1. Set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, and
+   merge both.
+2. Tag that commit `v` plus the version, such as `v0.2.0`, and push the tag.
+
+The release workflow runs the same tests, then attaches the installer and its
+checksum to a new GitHub release.
 
 ## What it does
 
@@ -96,6 +142,9 @@ killed, the next start restores it, or run this while Vitrine is not running:
 ```powershell
 .\vitrine.exe --restore
 ```
+
+`.\vitrine.exe --quit` closes the running copy as its own Quit does, which is
+what the installer uses.
 
 By hand: Settings, Personalization, Taskbar, Taskbar behaviors, and turn off
 automatic hiding. Then restart Explorer or sign out.

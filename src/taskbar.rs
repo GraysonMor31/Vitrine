@@ -487,3 +487,168 @@ fn sliders_glyph(target: &ID2D1RenderTarget, area: Bounds, s: f32, theme: &Theme
     }
     Ok(())
 }
+
+/// Never turns the bar on, which would hide the Windows taskbar, and never
+/// clicks an app or the clock, which would act on the desktop.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buttons::OpenWindow;
+    use crate::media::NowPlaying;
+    use crate::testing;
+
+    /// A bar of two pins and two other running apps, 1400 wide at 96 DPI.
+    fn bar() -> Taskbar {
+        let mut bar = Taskbar::new(testing::renderer()).unwrap();
+        bar.size = (1400.0, 48.0);
+        bar.pins = ["C:\\a.exe", "C:\\b.exe"]
+            .map(|path| Pin { path: path.into(), exe: None })
+            .into();
+        let window = |id, exe: &str| OpenWindow { id, exe: exe.into(), app_id: None };
+        let open = [window(1, "C:\\c.exe"), window(2, "C:\\d.exe")];
+        bar.buttons = arrange(&bar.pins, &open, &[]);
+        bar
+    }
+
+    fn middle(area: Bounds) -> (f32, f32) {
+        (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    }
+
+    fn keys(bar: &Taskbar) -> Vec<&str> {
+        bar.buttons.iter().map(|button| button.key.as_str()).collect()
+    }
+
+    fn drag(bar: &mut Taskbar, from: usize, to: usize) {
+        let theme = crate::theme::current(&Config::default());
+        let layout = bar.layout();
+        let ((x, y), (to, _)) = (middle(layout.apps[from]), middle(layout.apps[to]));
+        bar.press(x, y);
+        bar.pointer_moved(to, y, testing::renderer(), &theme).unwrap();
+    }
+
+    #[test]
+    fn everything_grows_with_the_chosen_height() {
+        let mut bar = bar();
+        assert_eq!(bar.unit(), 1.0);
+        bar.height = 72.0;
+        bar.size.1 = 72.0;
+        assert_eq!(bar.unit(), 1.5);
+        assert_eq!(bar.layout().clock.w, 150.0);
+    }
+
+    #[test]
+    fn start_and_the_figures_are_left_to_the_app() {
+        let mut bar = bar();
+        bar.shown.want_stats = true;
+        let layout = bar.layout();
+        let (x, y) = middle(layout.start);
+        assert_eq!(bar.click(x, y), Click::Start);
+        let (x, y) = middle(layout.stats.unwrap());
+        assert_eq!(bar.click(x, y), Click::Stats);
+        assert_eq!(bar.click(1.0, 1.0), Click::Done);
+    }
+
+    #[test]
+    fn the_player_is_clicked_by_its_parts() {
+        let mut bar = bar();
+        bar.shown.want_media = true;
+        bar.shown.latest.playing = Some(NowPlaying {
+            app: "player".into(),
+            title: "song".into(),
+            artist: String::new(),
+            playing: false,
+            can_previous: true,
+            can_next: true,
+            art: None,
+        });
+        let area = bar.layout().media.unwrap();
+        let next = Click::Media(widgets::Button::Next);
+        assert_eq!(bar.click(area.x + area.w - 10.0, area.y + area.h / 2.0), next);
+    }
+
+    #[test]
+    fn the_button_under_the_pointer_is_found() {
+        let bar = bar();
+        let (x, y) = middle(bar.layout().apps[2]);
+        assert_eq!(bar.button_at(x, y).map(|b| b.key), Some("c:\\c.exe".into()));
+        let (x, y) = middle(bar.layout().start);
+        assert!(bar.button_at(x, y).is_none());
+    }
+
+    #[test]
+    fn a_dragged_pin_stays_among_the_pins() {
+        let mut bar = bar();
+        // Towards the last running app: only as far as the last pin.
+        drag(&mut bar, 0, 3);
+        assert_eq!(keys(&bar), ["c:\\b.exe", "c:\\a.exe", "c:\\c.exe", "c:\\d.exe"]);
+        assert_eq!(bar.release(), Some(vec!["C:\\b.exe".into(), "C:\\a.exe".into()]));
+    }
+
+    #[test]
+    fn a_dragged_running_app_stays_among_the_others() {
+        let mut bar = bar();
+        drag(&mut bar, 3, 0);
+        assert_eq!(keys(&bar), ["c:\\a.exe", "c:\\b.exe", "c:\\d.exe", "c:\\c.exe"]);
+        assert_eq!(bar.release(), Some(vec!["C:\\a.exe".into(), "C:\\b.exe".into()]));
+    }
+
+    #[test]
+    fn a_press_that_stays_put_is_a_click_and_a_lost_drag_is_told() {
+        let mut bar = bar();
+        let (x, y) = middle(bar.layout().apps[0]);
+        bar.press(x, y);
+        assert_eq!(bar.release(), None);
+        drag(&mut bar, 0, 1);
+        assert!(bar.cancel_drag());
+        assert!(!bar.cancel_drag());
+    }
+
+    #[test]
+    fn reading_keeps_the_pins_first() {
+        let mut bar = bar();
+        assert!(bar.read());
+        assert_eq!(&keys(&bar)[..2], ["c:\\a.exe", "c:\\b.exe"]);
+        assert!(!bar.time.0.is_empty());
+    }
+
+    #[test]
+    fn a_bar_that_is_off_does_nothing() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut bar = bar();
+        bar.disable();
+        bar.reattach().unwrap();
+        bar.update(renderer, &theme).unwrap();
+        bar.render(renderer, &theme).unwrap();
+        assert!(!bar.active);
+    }
+
+    #[test]
+    fn the_bar_paints_all_it_holds() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut bar = bar();
+        bar.glass.place(0, 0, 1400, 48).unwrap();
+        bar.shown.want_stats = true;
+        bar.shown.want_media = true;
+        // Only so that it paints: nothing of the desktop is touched.
+        bar.active = true;
+        let mut latest = Snapshot::default();
+        latest.playing = Some(NowPlaying {
+            app: "player".into(),
+            title: "song".into(),
+            artist: "someone".into(),
+            playing: true,
+            can_previous: false,
+            can_next: true,
+            art: None,
+        });
+        bar.foreground = 1;
+        bar.take(latest, renderer, &theme).unwrap();
+        for x in [20.0, 700.0, 1380.0] {
+            bar.pointer_moved(x, 24.0, renderer, &theme).unwrap();
+        }
+        bar.pointer_left(renderer, &theme).unwrap();
+        bar.active = false;
+    }
+}

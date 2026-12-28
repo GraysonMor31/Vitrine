@@ -73,6 +73,11 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn log(message: &str) {
+    // A test must not write into the real log.
+    if cfg!(test) {
+        eprintln!("{message}");
+        return;
+    }
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("vitrine.log"));
@@ -122,43 +127,51 @@ fn add_pin(path: &str) {
 }
 
 fn remove_pins(paths: &[String]) {
-    edit_settings(|text| {
-        config::edit_lines(text, "pin", |raw| {
-            let pin = expanded(raw);
-            (!paths.iter().any(|path| search::same_path(path, &pin))).then(|| raw.to_string())
-        })
-    });
+    edit_settings(|text| without_pins(text, paths));
+}
+
+fn without_pins(text: &str, paths: &[String]) -> String {
+    config::edit_lines(text, "pin", |raw| {
+        let pin = expanded(raw);
+        (!paths.iter().any(|path| search::same_path(path, &pin))).then(|| raw.to_string())
+    })
 }
 
 /// Puts the pins' lines in the order of `order`, which holds them as used.
 fn reorder_pins(order: &[String]) {
-    edit_settings(|text| {
-        config::reorder_lines(text, "pin", |raw| {
-            let pin = expanded(raw);
-            order.iter().position(|path| search::same_path(path, &pin))
-        })
-    });
+    edit_settings(|text| pins_in_order(text, order));
+}
+
+fn pins_in_order(text: &str, order: &[String]) -> String {
+    config::reorder_lines(text, "pin", |raw| {
+        let pin = expanded(raw);
+        order.iter().position(|path| search::same_path(path, &pin))
+    })
 }
 
 /// Puts the groups in the order their names are given.
 fn reorder_groups(order: &[String]) {
-    edit_settings(|text| {
-        config::reorder_lines(text, "group", |value| {
-            let (name, _) = config::split_group(value)?;
-            order.iter().position(|known| known == name)
-        })
-    });
+    edit_settings(|text| groups_in_order(text, order));
+}
+
+fn groups_in_order(text: &str, order: &[String]) -> String {
+    config::reorder_lines(text, "group", |value| {
+        let (name, _) = config::split_group(value)?;
+        order.iter().position(|known| known == name)
+    })
 }
 
 /// Puts the apps of one group in the order of `order`.
 fn reorder_members(group: &str, order: &[String]) {
-    edit_settings(|text| {
-        config::reorder_lines(text, "group", |value| {
-            let (name, path) = config::split_group(value)?;
-            let path = expanded(path);
-            (name == group).then(|| order.iter().position(|p| search::same_path(p, &path)))?
-        })
-    });
+    edit_settings(|text| members_in_order(text, group, order));
+}
+
+fn members_in_order(text: &str, group: &str, order: &[String]) -> String {
+    config::reorder_lines(text, "group", |value| {
+        let (name, path) = config::split_group(value)?;
+        let path = expanded(path);
+        (name == group).then(|| order.iter().position(|p| search::same_path(p, &path)))?
+    })
 }
 
 fn add_to_group(name: &str, path: &str) {
@@ -167,24 +180,28 @@ fn add_to_group(name: &str, path: &str) {
 
 /// Takes `app` out of one group.
 fn remove_from_group(name: &str, app: &search::App) {
-    edit_settings(|text| {
-        config::edit_lines(text, "group", |value| {
-            let leaving = config::split_group(value).is_some_and(|(group, path)| {
-                group == name && search::is_entry(app, &expanded(path))
-            });
-            (!leaving).then(|| value.to_string())
-        })
-    });
+    edit_settings(|text| group_without(text, name, app));
+}
+
+fn group_without(text: &str, name: &str, app: &search::App) -> String {
+    config::edit_lines(text, "group", |value| {
+        let leaving = config::split_group(value).is_some_and(|(group, path)| {
+            group == name && search::is_entry(app, &expanded(path))
+        });
+        (!leaving).then(|| value.to_string())
+    })
 }
 
 /// Renames a group, or with no new name deletes it.
 fn rename_group(name: &str, to: Option<&str>) {
-    edit_settings(|text| {
-        config::edit_lines(text, "group", |value| match config::split_group(value) {
-            Some((group, path)) if group == name => to.map(|to| format!("{to} | {path}")),
-            _ => Some(value.to_string()),
-        })
-    });
+    edit_settings(|text| group_renamed(text, name, to));
+}
+
+fn group_renamed(text: &str, name: &str, to: Option<&str>) -> String {
+    config::edit_lines(text, "group", |value| match config::split_group(value) {
+        Some((group, path)) if group == name => to.map(|to| format!("{to} | {path}")),
+        _ => Some(value.to_string()),
+    })
 }
 
 impl App {
@@ -1119,5 +1136,96 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn unpinning_matches_paths_as_windows_does() {
+        std::env::set_var("VITRINE_TEST_ROOT", "C:\\Tools");
+        let text = "pin = %VITRINE_TEST_ROOT%\\a.exe\npin = C:\\b.exe\n";
+        assert_eq!(without_pins(text, &strings(&["c:\\tools\\A.exe"])), "pin = C:\\b.exe\n");
+        assert_eq!(without_pins(text, &strings(&["C:\\other.exe"])), text);
+    }
+
+    #[test]
+    fn a_new_order_keeps_the_lines_as_written() {
+        std::env::set_var("VITRINE_TEST_HOME", "C:\\Me");
+        let text = "pin = %VITRINE_TEST_HOME%\\a\ntheme = dark\npin = C:\\b\n";
+        assert_eq!(
+            pins_in_order(text, &strings(&["C:\\b", "C:\\Me\\a"])),
+            "pin = C:\\b\ntheme = dark\npin = %VITRINE_TEST_HOME%\\a\n"
+        );
+    }
+
+    #[test]
+    fn groups_and_their_apps_can_be_reordered() {
+        let text = "group = A | 1\ngroup = B | 2\ngroup = A | 3\n";
+        assert_eq!(
+            groups_in_order(text, &strings(&["B", "A"])),
+            "group = B | 2\ngroup = A | 1\ngroup = A | 3\n"
+        );
+        assert_eq!(
+            members_in_order(text, "A", &strings(&["3", "1"])),
+            "group = A | 3\ngroup = B | 2\ngroup = A | 1\n"
+        );
+    }
+
+    #[test]
+    fn a_group_is_renamed_or_deleted_whole() {
+        let text = "pin = a\ngroup = A | 1\ngroup = B | 2\ngroup = A | 3\n";
+        assert_eq!(
+            group_renamed(text, "A", Some("Tools")),
+            "pin = a\ngroup = Tools | 1\ngroup = B | 2\ngroup = Tools | 3\n"
+        );
+        assert_eq!(group_renamed(text, "A", None), "pin = a\ngroup = B | 2\n");
+    }
+
+    #[test]
+    fn an_app_leaves_one_group_only() {
+        let app = search::App { name: "App".into(), path: "C:\\app.exe".into(), target: None };
+        let text = "group = A | c:\\APP.exe\ngroup = B | C:\\app.exe\ngroup = A | C:\\other.exe\n";
+        assert_eq!(
+            group_without(text, "A", &app),
+            "group = B | C:\\app.exe\ngroup = A | C:\\other.exe\n"
+        );
+    }
+
+    #[test]
+    fn a_change_is_shown_no_more_widely_than_it_needs() {
+        let colours = [
+            Setting::Theme(config::ThemeChoice::Dark),
+            Setting::GlassColor(None),
+            Setting::Accent(None),
+            Setting::Tint(0.5),
+        ];
+        assert!(colours.iter().all(only_colors));
+        assert!(!colours.iter().any(only_island));
+
+        let island = [
+            Setting::IslandTabs(false),
+            Setting::WeatherCity("Lima".into()),
+            Setting::WeatherUnits(config::Units::Celsius),
+            Setting::FocusMinutes(50),
+            Setting::BreakMinutes(10),
+        ];
+        assert!(island.iter().all(only_island));
+        assert!(!island.iter().any(only_colors));
+
+        let neither = Setting::Taskbar(true);
+        assert!(!only_colors(&neither) && !only_island(&neither));
+    }
+
+    #[test]
+    fn everything_is_kept_in_one_folder() {
+        assert!(data_dir().ends_with("Vitrine"));
+        assert_eq!(settings_path(), data_dir().join("config.txt"));
     }
 }
