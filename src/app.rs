@@ -15,7 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, ShowWindow, ASFW_ANY, MB_ICONINFORMATION, MB_OK, SW_HIDE,
     SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
     WM_CAPTURECHANGED, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::config::{self, Config, Setting};
@@ -118,6 +119,37 @@ fn remove_pins(paths: &[String]) {
         config::edit_lines(text, "pin", |raw| {
             let pin = expanded(raw);
             (!paths.iter().any(|path| search::same_path(path, &pin))).then(|| raw.to_string())
+        })
+    });
+}
+
+/// Puts the pins' lines in the order of `order`, which holds them as used.
+fn reorder_pins(order: &[String]) {
+    edit_settings(|text| {
+        config::reorder_lines(text, "pin", |raw| {
+            let pin = expanded(raw);
+            order.iter().position(|path| search::same_path(path, &pin))
+        })
+    });
+}
+
+/// Puts the groups in the order their names are given.
+fn reorder_groups(order: &[String]) {
+    edit_settings(|text| {
+        config::reorder_lines(text, "group", |value| {
+            let (name, _) = config::split_group(value)?;
+            order.iter().position(|known| known == name)
+        })
+    });
+}
+
+/// Puts the apps of one group in the order of `order`.
+fn reorder_members(group: &str, order: &[String]) {
+    edit_settings(|text| {
+        config::reorder_lines(text, "group", |value| {
+            let (name, path) = config::split_group(value)?;
+            let path = expanded(path);
+            (name == group).then(|| order.iter().position(|p| search::same_path(p, &path)))?
         })
     });
 }
@@ -293,9 +325,26 @@ impl App {
             return Ok(());
         }
         let (x, y) = win::pointer(lparam);
+        // A release or lost capture that ends a drag is dealt with here.
+        let dragged = match message {
+            WM_LBUTTONUP if on_dock => self.dock.release().map(Some),
+            WM_LBUTTONUP if on_bar => self.taskbar.release().map(Some),
+            WM_CAPTURECHANGED if on_dock => self.dock.cancel_drag().then_some(None),
+            WM_CAPTURECHANGED if on_bar => self.taskbar.cancel_drag().then_some(None),
+            _ => None,
+        };
+        if let Some(order) = dragged {
+            if let Some(order) = order {
+                reorder_pins(&order);
+            }
+            // Reads the pins back, which undoes an abandoned drag.
+            return self.apply_lists();
+        }
         let Self { renderer, config, theme, dock, island, taskbar, start, .. } = self;
         match message {
-            WM_MOUSEMOVE if on_dock => dock.pointer_moved(x, renderer, theme)?,
+            WM_LBUTTONDOWN if on_dock => dock.press(x, y),
+            WM_LBUTTONDOWN if on_bar => taskbar.press(x, y),
+            WM_MOUSEMOVE if on_dock => dock.pointer_moved(x, y, renderer, theme)?,
             WM_MOUSEMOVE if on_bar => taskbar.pointer_moved(x, y, renderer, theme)?,
             WM_MOUSEMOVE => island.pointer_moved(),
             WM_MOUSELEAVE if on_dock => dock.pointer_left(),
@@ -356,7 +405,9 @@ impl App {
         let (x, y) = win::pointer(lparam);
         match message {
             WM_KEYDOWN => return start.key(VIRTUAL_KEY(wparam as u16), renderer, theme),
-            WM_LBUTTONUP => return start.click(x, y, renderer, theme),
+            WM_LBUTTONDOWN => start.press(x, y),
+            WM_LBUTTONUP => return start.release(x, y, renderer, theme),
+            WM_CAPTURECHANGED => start.cancel_drag(renderer, theme)?,
             WM_CHAR => start.character(wparam as u16, renderer, theme)?,
             WM_MOUSEWHEEL => {
                 // The high word is signed, in units of 120 to a notch.
@@ -827,7 +878,8 @@ fn start_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Opt
         WM_CLOSE => {
             with(|app| app.start.dismiss());
         }
-        WM_KEYDOWN | WM_CHAR | WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP => {
+        WM_KEYDOWN | WM_CHAR | WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN
+        | WM_LBUTTONUP | WM_CAPTURECHANGED => {
             match with(|app| app.start_input(message, wparam, lparam)) {
                 Some(Reply::Open(path)) => {
                     // Launched while the menu still has the foreground, so that
@@ -844,6 +896,11 @@ fn start_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Opt
                     match change {
                         Change::NewGroup { name, path } => add_to_group(&name, &path),
                         Change::RenameGroup { from, to } => rename_group(&from, Some(&to)),
+                        Change::ReorderPins(order) => reorder_pins(&order),
+                        Change::ReorderGroups(order) => reorder_groups(&order),
+                        Change::ReorderMembers { group, paths } => {
+                            reorder_members(&group, &paths);
+                        }
                     }
                     with(|app| app.apply_lists());
                 }
@@ -887,7 +944,8 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
             true
         }
         WM_TIMER => with(|app| app.timer(hwnd, wparam)).is_some(),
-        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_MBUTTONUP | APPBAR_MESSAGE => {
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP
+        | WM_CAPTURECHANGED | APPBAR_MESSAGE => {
             with(|app| app.message(hwnd, message, wparam, lparam)).is_some()
         }
         // Signing out or shutting down: the setting would outlive us.

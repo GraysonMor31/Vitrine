@@ -72,8 +72,9 @@ pub fn pinned(pins: &[String], apps: &[App], label: impl Fn(&str) -> String) -> 
         .collect()
 }
 
-/// A group's apps by name. Entries of the Applications folder that are no longer
-/// there have been uninstalled, and are left out.
+/// A group's apps, in the order the settings have them. Entries of the
+/// Applications folder that are no longer there have been uninstalled, and are
+/// left out.
 pub fn members(paths: &[String], apps: &[App], label: impl Fn(&str) -> String) -> Vec<App> {
     let present: Vec<String> = paths
         .iter()
@@ -83,9 +84,12 @@ pub fn members(paths: &[String], apps: &[App], label: impl Fn(&str) -> String) -
         })
         .cloned()
         .collect();
-    let mut found = pinned(&present, apps, label);
-    sort(&mut found);
-    found.dedup_by(|a, b| same_path(&a.path, &b.path));
+    let mut found: Vec<App> = Vec::new();
+    for app in pinned(&present, apps, label) {
+        if !found.iter().any(|known| same_path(&known.path, &app.path)) {
+            found.push(app);
+        }
+    }
     found
 }
 
@@ -129,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn a_group_lists_its_installed_apps_by_name() {
+    fn a_group_lists_its_installed_apps_once_in_the_order_given() {
         let apps = [
             App { path: "shell:AppsFolder\\zed".into(), ..app("Zed") },
             App { path: "shell:AppsFolder\\git".into(), ..app("Git") },
@@ -140,7 +144,7 @@ mod tests {
                 .to_vec();
         let names: Vec<String> =
             members(&paths, &apps, |_| "Tool".to_string()).into_iter().map(|app| app.name).collect();
-        assert_eq!(names, ["Git", "Tool", "Zed"]);
+        assert_eq!(names, ["Zed", "Git", "Tool"]);
     }
 
     #[test]

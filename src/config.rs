@@ -2,6 +2,7 @@
 //! No Windows calls.
 
 use crate::color::Rgb;
+use crate::layout::Align;
 
 pub const DEFAULT_TEXT: &str = "\
 # Vitrine settings. Change them in the settings window (right-click the taskbar
@@ -23,6 +24,10 @@ clock_24h = false
 # true replaces the Windows taskbar (and the dock) with Vitrine's.
 # Tray icons are not available while it is on.
 taskbar = false
+# taskbar height, 36 to 72
+taskbar_size = 48
+# center, or left like classic Windows
+taskbar_align = center
 # Start menu groups are lines of the form 'group = Name | app'. The Start menu
 # writes them: right-click an app there.
 
@@ -64,6 +69,8 @@ pub enum Setting {
     Magnification(f32),
     Clock24h(bool),
     Taskbar(bool),
+    TaskbarSize(f32),
+    TaskbarAlign(Align),
     WallpaperFolder(String),
 }
 
@@ -80,6 +87,8 @@ impl Setting {
             Self::Magnification(value) => ("magnification", format!("{value:.2}")),
             Self::Clock24h(value) => ("clock_24h", value.to_string()),
             Self::Taskbar(value) => ("taskbar", value.to_string()),
+            Self::TaskbarSize(value) => ("taskbar_size", format!("{value:.0}")),
+            Self::TaskbarAlign(value) => ("taskbar_align", value.name().to_string()),
             Self::WallpaperFolder(value) => ("wallpaper_folder", value.clone()),
         }
     }
@@ -94,6 +103,8 @@ impl Setting {
             Self::Magnification(value) => config.magnification = *value,
             Self::Clock24h(value) => config.clock_24h = *value,
             Self::Taskbar(value) => config.taskbar = *value,
+            Self::TaskbarSize(value) => config.taskbar_size = *value,
+            Self::TaskbarAlign(value) => config.taskbar_align = *value,
             Self::WallpaperFolder(value) => config.wallpaper_folder = Some(value.clone()),
         }
     }
@@ -111,6 +122,9 @@ pub struct Config {
     pub magnification: f32,
     pub clock_24h: bool,
     pub taskbar: bool,
+    /// Its height at 96 DPI.
+    pub taskbar_size: f32,
+    pub taskbar_align: Align,
     /// Paths as written; expand with [`expand_env`] before use.
     pub pins: Vec<String>,
     /// Start menu groups, one `(name, path as written)` per member.
@@ -129,6 +143,8 @@ impl Default for Config {
             magnification: 0.45,
             clock_24h: false,
             taskbar: false,
+            taskbar_size: 48.0,
+            taskbar_align: Align::Center,
             pins: Vec::new(),
             groups: Vec::new(),
         }
@@ -189,6 +205,13 @@ pub fn parse(text: &str) -> Config {
             "magnification" => set_number(&mut config.magnification, value, 0.0, 1.0),
             "clock_24h" => config.clock_24h = value == "true",
             "taskbar" => config.taskbar = value == "true",
+            "taskbar_size" => set_number(&mut config.taskbar_size, value, 36.0, 72.0),
+            "taskbar_align" => {
+                config.taskbar_align = match value {
+                    "left" => Align::Left,
+                    _ => Align::Center,
+                }
+            }
             "pin" if !value.is_empty() => config.pins.push(unquoted(value).to_string()),
             "group" => {
                 if let Some((name, path)) = split_group(value) {
@@ -268,6 +291,26 @@ pub fn swap_lines(text: &str, key: &str, from: usize, to: usize) -> String {
     let found = places(&lines, key);
     if let (Some(&a), Some(&b)) = (found.get(from), found.get(to)) {
         lines.swap(a, b);
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Returns `text` with the lines of a repeating `key` put in the order of their
+/// `rank`. The ranked lines trade places among themselves; lines without a rank,
+/// and everything else, stay where they are.
+pub fn reorder_lines(text: &str, key: &str, rank: impl Fn(&str) -> Option<usize>) -> String {
+    let mut lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    let (slots, mut ranked): (Vec<usize>, Vec<(usize, &str)>) = places(&lines, key)
+        .into_iter()
+        .filter_map(|at| {
+            let rank = rank(unquoted(value_of(lines[at], key)?))?;
+            Some((at, (rank, lines[at])))
+        })
+        .unzip();
+    // Stable, so that lines of one rank keep their order.
+    ranked.sort_by_key(|&(rank, _)| rank);
+    for (at, (_, line)) in slots.into_iter().zip(ranked) {
+        lines[at] = line;
     }
     lines.join("\n") + "\n"
 }
@@ -363,6 +406,8 @@ mod tests {
             Setting::Magnification(0.2),
             Setting::Clock24h(true),
             Setting::Taskbar(true),
+            Setting::TaskbarSize(60.0),
+            Setting::TaskbarAlign(Align::Left),
             Setting::WallpaperFolder("C:\\Pictures".to_string()),
         ];
         let mut text = DEFAULT_TEXT.to_string();
@@ -383,6 +428,24 @@ mod tests {
         assert_eq!(swap_lines(text, "pin", 1, 2), text);
         assert_eq!(remove_line(text, "pin", 1), "pin = a\n# pin = x\npin =\ntheme = dark\n");
         assert_eq!(remove_line(text, "pin", 2), text);
+    }
+
+    #[test]
+    fn ranked_lines_trade_places_and_others_stay() {
+        let text = "pin = a\n# pin = x\npin = gone\ntheme = dark\npin = \"b\"\npin = c\n";
+        let order = ["c", "a", "b"];
+        let rank = |value: &str| order.iter().position(|&known| known == value);
+        assert_eq!(
+            reorder_lines(text, "pin", rank),
+            "pin = c\n# pin = x\npin = gone\ntheme = dark\npin = a\npin = \"b\"\n"
+        );
+        // Lines of one rank, as the members of a group, stay in their own order.
+        let groups = "group = A | 1\ngroup = B | 2\ngroup = A | 3\n";
+        let rank = |value: &str| Some(usize::from(split_group(value)?.0 == "A"));
+        assert_eq!(
+            reorder_lines(groups, "group", rank),
+            "group = B | 2\ngroup = A | 1\ngroup = A | 3\n"
+        );
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::color::Rgb;
 use crate::config::{expand_env, Config, Setting, ThemeChoice};
 use crate::draw::{fade, fill, font, single_line, text};
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
+use crate::layout::Align;
 use crate::theme::{self, Theme};
 use crate::wallpaper::{self, Fit};
 use crate::{apps, icons, win};
@@ -150,6 +151,7 @@ enum Slider {
     Tint,
     IconSize,
     Magnification,
+    TaskbarSize,
     Hue(Part),
     Saturation(Part),
     Brightness(Part),
@@ -516,6 +518,21 @@ impl Settings {
             toggle("24-hour clock", config.clock_24h),
             Some(Act::Set(Setting::Clock24h(!config.clock_24h))),
         );
+        page.y += 8.0;
+        let aligns = [
+            (Align::Center, "Apps in the center"),
+            (Align::Left, "Apps on the left"),
+        ];
+        page.choices(
+            170.0,
+            aligns.map(|(align, label)| {
+                let selected = config.taskbar_align == align;
+                (label.to_string(), selected, Act::Set(Setting::TaskbarAlign(align)))
+            }),
+        );
+        let size = config.taskbar_size;
+        let fraction = (size - 36.0) / 36.0;
+        page.slider("Taskbar size", format!("{size:.0}"), fraction, Slider::TaskbarSize);
         page.heading("Dock");
         page.note("Shown while the Vitrine taskbar is off.");
         let size = config.icon_size;
@@ -527,7 +544,7 @@ impl Settings {
 
     fn pinned(&self, page: &mut Column) {
         page.heading("Pinned apps");
-        page.note("On the taskbar, the dock and the Start menu, in this order.");
+        page.note("Shown in this order. You can also drag them where they appear.");
         let count = self.pins.len();
         for (at, pin) in self.pins.iter().enumerate() {
             let (x, y, width) = (page.x, page.y, page.width);
@@ -688,6 +705,9 @@ impl Settings {
             Slider::Tint => return Some(Setting::Tint(hundredths)),
             Slider::IconSize => return Some(Setting::IconSize((24.0 + fraction * 72.0).round())),
             Slider::Magnification => return Some(Setting::Magnification(hundredths)),
+            Slider::TaskbarSize => {
+                return Some(Setting::TaskbarSize((36.0 + fraction * 36.0).round()));
+            }
             Slider::Hue(part) => {
                 self.hsv.0 = fraction * 359.0;
                 part

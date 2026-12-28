@@ -15,6 +15,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
 };
@@ -25,9 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::buttons::{arrange, click_action, Action, Button, Pin};
 use crate::config::Config;
+use crate::drag::{self, Drag};
 use crate::draw::{fill, font, text};
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
-use crate::layout::{BarLayout, Target};
+use crate::layout::{Align, BarLayout, Target};
 use crate::theme::Theme;
 use crate::windows_list::{self, WindowList};
 use crate::{apps, clock, dock, icons, native, win};
@@ -45,6 +47,12 @@ pub struct Taskbar {
     pub active: bool,
     scale: f32,
     size: (f32, f32),
+    /// The height chosen in the settings, at 96 DPI. Everything in the bar
+    /// grows and shrinks with it.
+    height: f32,
+    align: Align,
+    /// The app button being pressed or dragged, by key.
+    drag: Option<Drag<String>>,
     /// The screen space last reserved, to avoid re-announcing it.
     reserved: RECT,
     clock_24h: bool,
@@ -66,6 +74,9 @@ impl Taskbar {
             active: false,
             scale: 1.0,
             size: (1.0, 1.0),
+            height: HEIGHT,
+            align: Align::Center,
+            drag: None,
             reserved: RECT::default(),
             clock_24h: false,
             pins: Vec::new(),
@@ -104,6 +115,8 @@ impl Taskbar {
         }
 
         self.clock_24h = config.clock_24h;
+        self.height = config.taskbar_size;
+        self.align = config.taskbar_align;
         self.pins = apps::present(&config.pins)
             .into_iter()
             .map(|path| Pin { exe: apps::target(&path), path })
@@ -120,6 +133,7 @@ impl Taskbar {
             return;
         }
         self.active = false;
+        self.drag = None;
         self.reserved = RECT::default();
         let mut data = self.appbar();
         unsafe {
@@ -145,7 +159,7 @@ impl Taskbar {
     pub fn place(&mut self) -> Result<()> {
         self.scale = unsafe { GetDpiForWindow(self.glass.hwnd) } as f32 / 96.0;
         let margin = (MARGIN * self.scale) as i32;
-        let height = (HEIGHT * self.scale) as i32;
+        let height = (self.height * self.scale) as i32;
         let (screen_w, screen_h) =
             unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
 
@@ -165,8 +179,14 @@ impl Taskbar {
         self.glass.place(data.rc.left + margin, data.rc.top + margin, width, height)
     }
 
+    /// Pixels to one unit of the bar's contents, which are drawn for a bar of
+    /// the usual height.
+    fn unit(&self) -> f32 {
+        self.scale * self.height / HEIGHT
+    }
+
     fn layout(&self) -> BarLayout {
-        BarLayout::new(self.size.0, self.size.1, self.buttons.len(), self.scale)
+        BarLayout::new(self.size.0, self.size.1, self.buttons.len(), self.unit(), self.align)
     }
 
     /// Refreshes windows and clock. Returns whether anything visible changed.
@@ -205,17 +225,23 @@ impl Taskbar {
             return Ok(());
         }
         let layout = self.layout();
-        let s = self.scale;
+        let hairline = self.scale.max(1.0);
+        let s = self.unit();
         let panel = Bounds { x: 0.0, y: 0.0, w: self.size.0, h: self.size.1 };
         let radius = 14.0 * s;
         self.glass.set_panel(panel, radius)?;
         self.glass.set_input_region(panel, radius);
 
+        // A button being dragged stays lit wherever it has got to.
+        let held = self.drag.as_ref().filter(|drag| drag.moving);
+        let held = held.and_then(|drag| self.buttons.iter().position(|b| b.key == drag.item));
+
         let Self { glass, buttons, icons, hover, foreground, time, .. } = self;
         glass.draw(|target| {
-            draw_rim(target, panel, radius, theme.rim, s.max(1.0))?;
+            draw_rim(target, panel, radius, theme.rim, hairline)?;
 
             let hovered = match *hover {
+                _ if held.is_some() => held.and_then(|i| layout.apps.get(i).copied()),
                 Some(Target::Start) => Some(layout.start),
                 Some(Target::QuickSettings) => Some(layout.quick),
                 Some(Target::Clock) => Some(layout.clock),
@@ -286,12 +312,73 @@ impl Taskbar {
             win::track_leave(self.glass.hwnd);
             self.tracking = true;
         }
+        let slack = drag::SLACK * self.scale;
+        if let Some(held) = &mut self.drag {
+            if held.follow(x, y, slack) {
+                if self.carry(x) {
+                    self.render(renderer, theme)?;
+                }
+                return Ok(());
+            }
+        }
         let hover = self.layout().hit(x, y);
         if hover != self.hover {
             self.hover = hover;
             self.render(renderer, theme)?;
         }
         Ok(())
+    }
+
+    /// The button went down: perhaps the start of a drag.
+    pub fn press(&mut self, x: f32, y: f32) {
+        let Some(button) = self.button_at(x, y) else { return };
+        self.drag = Some(Drag::new(button.key, x, y));
+        unsafe { SetCapture(self.glass.hwnd) };
+    }
+
+    /// Moves the dragged button under the pointer. Pinned buttons trade places
+    /// with pinned ones, and running ones with running ones. Returns whether
+    /// anything moved.
+    fn carry(&mut self, x: f32) -> bool {
+        let Some(held) = &self.drag else { return false };
+        let Some(from) = self.buttons.iter().position(|b| b.key == held.item) else {
+            return false;
+        };
+        // Pins come first.
+        let pinned = self.buttons.iter().take_while(|b| b.pin.is_some()).count();
+        let section = if from < pinned { 0..pinned } else { pinned..self.buttons.len() };
+        let layout = self.layout();
+        let Some(slots) = layout.apps.get(section.clone()) else { return false };
+        let level = slots.first().map_or(0.0, |slot| slot.y + slot.h / 2.0);
+        let Some(to) = drag::nearest(slots, x, level).map(|at| section.start + at) else {
+            return false;
+        };
+        if to == from {
+            return false;
+        }
+        drag::shift(&mut self.buttons, from, to);
+        if from < pinned {
+            // The pinned buttons are the pins, one for one.
+            drag::shift(&mut self.pins, from, to);
+        }
+        true
+    }
+
+    /// The button came up. After a drag, returns the order the pins are now
+    /// in; `None` means it was a click.
+    pub fn release(&mut self) -> Option<Vec<String>> {
+        let held = self.drag.take()?;
+        let _ = unsafe { ReleaseCapture() };
+        if held.moving {
+            // Let go outside the window, this reports the pointer gone at once.
+            win::track_leave(self.glass.hwnd);
+        }
+        held.moving.then(|| self.pins.iter().map(|pin| pin.path.clone()).collect())
+    }
+
+    /// Something else took the mouse. Returns whether a drag was under way.
+    pub fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some_and(|held| held.moving)
     }
 
     pub fn pointer_left(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {

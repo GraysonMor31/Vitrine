@@ -9,6 +9,7 @@ mod color;
 mod config;
 mod dialog;
 mod dock;
+mod drag;
 mod draw;
 mod glass;
 mod icons;
