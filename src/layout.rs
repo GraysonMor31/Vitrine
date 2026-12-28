@@ -20,6 +20,8 @@ impl Bounds {
 pub enum Target {
     Start,
     App(usize),
+    Media,
+    Stats,
     QuickSettings,
     Clock,
 }
@@ -45,6 +47,9 @@ impl Align {
 pub struct BarLayout {
     pub start: Bounds,
     pub apps: Vec<Bounds>,
+    /// Absent when not wanted or there is no room.
+    pub media: Option<Bounds>,
+    pub stats: Option<Bounds>,
     pub quick: Bounds,
     pub clock: Bounds,
 }
@@ -52,7 +57,16 @@ pub struct BarLayout {
 impl BarLayout {
     /// Start and the apps sit together, in the middle or at the left, and system
     /// items at the right. App buttons narrow when there are too many to fit.
-    pub fn new(width: f32, height: f32, count: usize, scale: f32, align: Align) -> Self {
+    /// `widgets` are the widths asked for by the player and the figures, 0 for
+    /// none; a narrow bar does without them.
+    pub fn new(
+        width: f32,
+        height: f32,
+        count: usize,
+        scale: f32,
+        align: Align,
+        widgets: [f32; 2],
+    ) -> Self {
         let pad = 4.0 * scale;
         let gap = 4.0 * scale;
         let side = height - pad * 2.0;
@@ -61,7 +75,21 @@ impl BarLayout {
         let clock = item(width - pad - 100.0 * scale, 100.0 * scale);
         let quick = item(clock.x - gap - side, side);
 
-        let room = (quick.x - gap - pad).max(0.0);
+        // Leaves the apps room for at least a handful.
+        let least = pad + side * 8.0;
+        let mut edge = quick.x;
+        let mut widget = |wanted: f32| {
+            let x = edge - gap - wanted;
+            (wanted > 0.0 && x >= least).then(|| {
+                edge = x;
+                item(x, wanted)
+            })
+        };
+        // The figures sit next to quick settings, the player beyond them.
+        let stats = widget(widgets[1]);
+        let media = widget(widgets[0]);
+
+        let room = (edge - gap - pad).max(0.0);
         let n = count as f32;
         // Each app takes one step: a gap and then its button. Both shrink.
         let step = ((room - side).max(0.0) / n.max(1.0)).min(side + gap);
@@ -75,12 +103,16 @@ impl BarLayout {
         let apps = (0..count)
             .map(|i| item(left + side + spacing + i as f32 * step, step - spacing))
             .collect();
-        Self { start: item(left, side), apps, quick, clock }
+        Self { start: item(left, side), apps, media, stats, quick, clock }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Target> {
         if self.start.contains(x, y) {
             Some(Target::Start)
+        } else if self.media.is_some_and(|b| b.contains(x, y)) {
+            Some(Target::Media)
+        } else if self.stats.is_some_and(|b| b.contains(x, y)) {
+            Some(Target::Stats)
         } else if self.quick.contains(x, y) {
             Some(Target::QuickSettings)
         } else if self.clock.contains(x, y) {
@@ -427,7 +459,7 @@ mod tests {
 
     #[test]
     fn bar_centres_apps_and_hits_them() {
-        let bar = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center);
+        let bar = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center, [0.0; 2]);
         let last = bar.apps[2];
         assert_eq!(bar.start.x, 1000.0 - (last.x + last.w));
         assert_eq!(bar.hit(last.x + 1.0, 20.0), Some(Target::App(2)));
@@ -439,7 +471,7 @@ mod tests {
     fn crowded_bar_never_overlaps_the_system_items() {
         for count in [0, 1, 12, 40, 200] {
             for align in [Align::Center, Align::Left] {
-                let bar = BarLayout::new(800.0, 48.0, count, 1.0, align);
+                let bar = BarLayout::new(800.0, 48.0, count, 1.0, align, [0.0; 2]);
                 let end = bar.apps.last().map_or(bar.start.x + bar.start.w, |b| b.x + b.w);
                 assert!(bar.start.x >= 0.0 && end <= bar.quick.x, "{count} apps overflow");
             }
@@ -447,9 +479,22 @@ mod tests {
     }
 
     #[test]
+    fn widgets_sit_before_quick_settings_and_make_way_on_a_narrow_bar() {
+        let bar = BarLayout::new(2000.0, 48.0, 30, 1.0, Align::Center, [290.0, 236.0]);
+        let (media, stats) = (bar.media.unwrap(), bar.stats.unwrap());
+        assert!(bar.apps[29].x + bar.apps[29].w <= media.x);
+        assert!(media.x + media.w < stats.x && stats.x + stats.w < bar.quick.x);
+        assert_eq!(bar.hit(media.x + 1.0, 20.0), Some(Target::Media));
+        assert_eq!(bar.hit(stats.x + 1.0, 20.0), Some(Target::Stats));
+
+        let narrow = BarLayout::new(800.0, 48.0, 3, 1.0, Align::Center, [290.0, 236.0]);
+        assert!(narrow.stats.is_some() && narrow.media.is_none());
+    }
+
+    #[test]
     fn a_left_bar_starts_at_the_edge() {
-        let centred = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center);
-        let left = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Left);
+        let centred = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center, [0.0; 2]);
+        let left = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Left, [0.0; 2]);
         assert_eq!(left.start.x, 4.0);
         assert_eq!(left.apps[1].x - left.start.x, centred.apps[1].x - centred.start.x);
         assert_eq!((left.quick, left.clock), (centred.quick, centred.clock));

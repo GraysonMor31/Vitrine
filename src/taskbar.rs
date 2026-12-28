@@ -28,9 +28,11 @@ use crate::buttons::{arrange, click_action, Action, Button, Pin};
 use crate::config::Config;
 use crate::drag::{self, Drag};
 use crate::draw::{fill, font, text};
+use crate::feed::Snapshot;
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{Align, BarLayout, Target};
 use crate::theme::Theme;
+use crate::widgets::{self, Change, Click, Painter, Shown};
 use crate::windows_list::{self, WindowList};
 use crate::{apps, clock, dock, icons, native, win};
 
@@ -63,6 +65,9 @@ pub struct Taskbar {
     /// By button key. `None` means no icon could be loaded.
     icons: HashMap<String, Option<ID2D1Bitmap>>,
     hover: Option<Target>,
+    /// The part of the player under the pointer.
+    media_hover: Option<widgets::Button>,
+    shown: Shown,
     tracking: bool,
     time: (String, String),
 }
@@ -85,6 +90,8 @@ impl Taskbar {
             foreground: 0,
             icons: HashMap::new(),
             hover: None,
+            media_hover: None,
+            shown: Shown::default(),
             tracking: false,
             time: Default::default(),
         })
@@ -117,6 +124,8 @@ impl Taskbar {
         self.clock_24h = config.clock_24h;
         self.height = config.taskbar_size;
         self.align = config.taskbar_align;
+        self.shown.want_stats = config.stats;
+        self.shown.want_media = config.media;
         self.pins = apps::present(&config.pins)
             .into_iter()
             .map(|path| Pin { exe: apps::target(&path), path })
@@ -186,7 +195,21 @@ impl Taskbar {
     }
 
     fn layout(&self) -> BarLayout {
-        BarLayout::new(self.size.0, self.size.1, self.buttons.len(), self.unit(), self.align)
+        let unit = self.unit();
+        let widgets = self.shown.widths(unit);
+        BarLayout::new(self.size.0, self.size.1, self.buttons.len(), unit, self.align, widgets)
+    }
+
+    /// New figures, or news of what is playing.
+    pub fn take(&mut self, latest: Snapshot, renderer: &Renderer, theme: &Theme) -> Result<()> {
+        if self.shown.take(latest) != Change::Nothing {
+            self.render(renderer, theme)?;
+        }
+        Ok(())
+    }
+
+    fn media_at(&self, x: f32, y: f32) -> Option<widgets::Button> {
+        widgets::media_hit(self.layout().media?, self.unit(), x, y)
     }
 
     /// Refreshes windows and clock. Returns whether anything visible changed.
@@ -236,7 +259,7 @@ impl Taskbar {
         let held = self.drag.as_ref().filter(|drag| drag.moving);
         let held = held.and_then(|drag| self.buttons.iter().position(|b| b.key == drag.item));
 
-        let Self { glass, buttons, icons, hover, foreground, time, .. } = self;
+        let Self { glass, buttons, icons, hover, media_hover, shown, foreground, time, .. } = self;
         glass.draw(|target| {
             draw_rim(target, panel, radius, theme.rim, hairline)?;
 
@@ -246,7 +269,8 @@ impl Taskbar {
                 Some(Target::QuickSettings) => Some(layout.quick),
                 Some(Target::Clock) => Some(layout.clock),
                 Some(Target::App(i)) => layout.apps.get(i).copied(),
-                None => None,
+                // The widgets light up their own parts.
+                Some(Target::Media | Target::Stats) | None => None,
             };
             if let Some(area) = hovered {
                 fill(target, area, 8.0 * s, theme.hover)?;
@@ -254,6 +278,15 @@ impl Taskbar {
 
             start_glyph(target, layout.start, s, theme)?;
             sliders_glyph(target, layout.quick, s, theme)?;
+
+            let painter = Painter { target, renderer, theme, u: s };
+            let Shown { latest, cover, .. } = shown;
+            if let (Some(area), Some(playing)) = (layout.media, &latest.playing) {
+                painter.media(area, playing, *media_hover, cover)?;
+            }
+            if let Some(area) = layout.stats {
+                painter.stats(area, latest, *hover == Some(Target::Stats))?;
+            }
 
             for (button, area) in buttons.iter().zip(&layout.apps) {
                 let icon = icons.entry(button.key.clone()).or_insert_with(|| {
@@ -322,8 +355,10 @@ impl Taskbar {
             }
         }
         let hover = self.layout().hit(x, y);
-        if hover != self.hover {
+        let media = self.media_at(x, y);
+        if hover != self.hover || media != self.media_hover {
             self.hover = hover;
+            self.media_hover = media;
             self.render(renderer, theme)?;
         }
         Ok(())
@@ -384,17 +419,22 @@ impl Taskbar {
     pub fn pointer_left(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
         self.tracking = false;
         self.hover = None;
+        self.media_hover = None;
         self.render(renderer, theme)
     }
 
-    /// Returns `true` for the Start button, which is the caller's to act on.
-    pub fn click(&mut self, x: f32, y: f32) -> bool {
+    /// Acts on the click, or says what the caller is to do about it.
+    pub fn click(&mut self, x: f32, y: f32) -> Click {
         match self.layout().hit(x, y) {
-            Some(Target::Start) => return true,
+            Some(Target::Start) => return Click::Start,
+            Some(Target::Media) => {
+                return self.media_at(x, y).map_or(Click::Done, Click::Media);
+            }
+            Some(Target::Stats) => return Click::Stats,
             Some(Target::QuickSettings) => windows_list::windows_key('a'),
             Some(Target::Clock) => windows_list::windows_key('n'),
             Some(Target::App(index)) => {
-                let Some(button) = self.buttons.get(index) else { return false };
+                let Some(button) = self.buttons.get(index) else { return Click::Done };
                 // Read now: the poll may be half a second old.
                 match click_action(&button.windows, windows_list::foreground()) {
                     Action::Launch => dock::open(&button.launch),
@@ -404,9 +444,8 @@ impl Taskbar {
             }
             None => {}
         }
-        false
+        Click::Done
     }
-
     /// The app button under the pointer, if any.
     pub fn button_at(&self, x: f32, y: f32) -> Option<Button> {
         match self.layout().hit(x, y) {
