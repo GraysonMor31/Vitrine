@@ -1,6 +1,6 @@
 //! The reusable glass panel: a live blurred backdrop, a tint, and a Direct2D
 //! content layer, composed by the GPU through Windows.UI.Composition. The dock,
-//! the island and later the Start menu and taskbar are all one of these.
+//! the island, the taskbar and the Start menu are all one of these.
 
 use windows::core::{Interface, Result, BOOL, PCWSTR};
 use windows::Foundation::Size;
@@ -106,7 +106,15 @@ pub struct Glass {
 
 impl Glass {
     pub fn new(renderer: &Renderer, title: PCWSTR) -> Result<Self> {
-        let hwnd = win::create_overlay(title)?;
+        Self::on(renderer, win::create_overlay(title)?)
+    }
+
+    /// A panel that takes the keyboard when shown.
+    pub fn popup(renderer: &Renderer, title: PCWSTR) -> Result<Self> {
+        Self::on(renderer, win::create_popup(title)?)
+    }
+
+    fn on(renderer: &Renderer, hwnd: HWND) -> Result<Self> {
         let enabled = BOOL::from(true);
         unsafe {
             DwmSetWindowAttribute(

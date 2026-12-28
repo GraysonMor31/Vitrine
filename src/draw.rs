@@ -8,7 +8,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
 use crate::glass::Bounds;
@@ -37,6 +38,29 @@ pub fn font(
         style.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         Ok(style)
     }
+}
+
+/// Keeps `style` to one line, ending in an ellipsis where that does not fit.
+pub fn single_line(dwrite: &IDWriteFactory, style: &IDWriteTextFormat) -> Result<()> {
+    unsafe {
+        style.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let sign = dwrite.CreateEllipsisTrimmingSign(style)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            ..Default::default()
+        };
+        style.SetTrimming(&trimming, &sign)
+    }
+}
+
+/// How wide `value` draws in `style`.
+pub fn text_width(dwrite: &IDWriteFactory, value: &str, style: &IDWriteTextFormat) -> Result<f32> {
+    let wide: Vec<u16> = value.encode_utf16().collect();
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe {
+        dwrite.CreateTextLayout(&wide, style, f32::MAX, f32::MAX)?.GetMetrics(&mut metrics)?;
+    }
+    Ok(metrics.widthIncludingTrailingWhitespace)
 }
 
 pub fn text(

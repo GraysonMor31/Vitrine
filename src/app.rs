@@ -5,20 +5,23 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use windows::core::{w, Result, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, PostQuitMessage, RegisterWindowMessageW, ShowWindow, MB_ICONINFORMATION, MB_OK,
-    SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterWindowMessageW, ShowWindow, ASFW_ANY, MB_ICONINFORMATION, MB_OK, SW_HIDE,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::config::{self, Config};
 use crate::dock::{self, Dock};
 use crate::glass::Renderer;
 use crate::island::{Island, CLOCK_TIMER};
+use crate::start::{self, Reply, StartMenu};
 use crate::taskbar::{Taskbar, APPBAR_MESSAGE, POLL_TIMER};
 use crate::theme::{self, Theme};
 use crate::win::{self, MenuItem};
@@ -31,6 +34,7 @@ struct App {
     dock: Dock,
     island: Island,
     taskbar: Taskbar,
+    start: StartMenu,
     /// Everything is hidden while something is full-screen. Two sources report
     /// it and they do not always agree, so each keeps its own answer.
     fullscreen_polled: bool,
@@ -44,6 +48,8 @@ thread_local! {
     /// Message numbers Windows assigns at run time.
     static SHELL_HOOK: Cell<u32> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Known without borrowing the app, which may be busy when focus changes.
+    static START_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
 pub fn data_dir() -> PathBuf {
@@ -93,6 +99,8 @@ fn save_setting(key: &str, value: &str) {
 impl App {
     /// Re-reads theme and screen metrics, then repaints the panels.
     fn refresh(&mut self) -> Result<()> {
+        // It is placed and coloured when it opens.
+        self.start.close()?;
         self.theme = theme::current(&self.config);
         self.taskbar_error = None;
         if self.config.taskbar {
@@ -120,13 +128,18 @@ impl App {
         Ok(())
     }
 
-    fn show_panels(&self) {
+    fn show_panels(&mut self) {
         let visible = [
             (self.dock.glass.hwnd, !self.taskbar.active),
             (self.island.glass.hwnd, true),
             (self.taskbar.glass.hwnd, self.taskbar.active),
         ];
         let hidden = self.fullscreen_polled || self.fullscreen_announced;
+        if hidden {
+            if let Err(error) = self.start.close() {
+                log(&format!("start menu: {error}"));
+            }
+        }
         for (hwnd, wanted) in visible {
             let show = if wanted && !hidden { SW_SHOWNOACTIVATE } else { SW_HIDE };
             let _ = unsafe { ShowWindow(hwnd, show) };
@@ -141,7 +154,7 @@ impl App {
             return Ok(());
         }
         let (x, y) = win::pointer(lparam);
-        let Self { renderer, theme, dock, island, taskbar, .. } = self;
+        let Self { renderer, config, theme, dock, island, taskbar, start, .. } = self;
         match message {
             WM_MOUSEMOVE if on_dock => dock.pointer_moved(x, renderer, theme)?,
             WM_MOUSEMOVE if on_bar => taskbar.pointer_moved(x, y, renderer, theme)?,
@@ -149,11 +162,26 @@ impl App {
             WM_MOUSELEAVE if on_dock => dock.pointer_left(),
             WM_MOUSELEAVE if on_bar => taskbar.pointer_left(renderer, theme)?,
             WM_MOUSELEAVE => island.pointer_left(),
-            WM_LBUTTONUP if on_dock => dock.click(x, y),
-            WM_LBUTTONUP if on_bar => taskbar.click(x, y),
+            // A click on any other panel also closes the Start menu, after
+            // acting, while the menu may still hold the foreground.
+            WM_LBUTTONUP if on_dock => {
+                dock.click(x, y);
+                start.close()?;
+            }
+            WM_LBUTTONUP if on_bar => {
+                if !taskbar.click(x, y) {
+                    start.close()?;
+                } else if start.open {
+                    start.dismiss()?;
+                } else {
+                    start.open(config, theme, renderer)?;
+                }
+            }
+            WM_LBUTTONUP => start.close()?,
             WM_MBUTTONUP if on_bar => {
                 if let Some(button) = taskbar.button_at(x, y) {
                     dock::open(&button.launch);
+                    start.close()?;
                 }
             }
             APPBAR_MESSAGE if on_bar => match wparam as u32 {
@@ -177,6 +205,30 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Typing, pointing and clicking in the Start menu.
+    fn start_input(&mut self, message: u32, wparam: usize, lparam: LPARAM) -> Result<Reply> {
+        let Self { renderer, theme, start, .. } = self;
+        if !start.open {
+            // Messages still queued from before it closed.
+            return Ok(Reply::Stay);
+        }
+        let (x, y) = win::pointer(lparam);
+        match message {
+            WM_KEYDOWN => return start.key(VIRTUAL_KEY(wparam as u16), renderer, theme),
+            WM_LBUTTONUP => return Ok(start.click(x, y)),
+            WM_CHAR => start.character(wparam as u16, renderer, theme)?,
+            WM_MOUSEWHEEL => {
+                // The high word is signed, in units of 120 to a notch.
+                let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+                start.wheel(notches, renderer, theme)?;
+            }
+            WM_MOUSEMOVE => start.pointer_moved(x, y, renderer, theme)?,
+            WM_MOUSELEAVE => start.pointer_left(renderer, theme)?,
+            _ => {}
+        }
+        Ok(Reply::Stay)
     }
 
     fn timer(&mut self, hwnd: HWND, id: usize) -> Result<()> {
@@ -212,6 +264,8 @@ pub fn start() -> Result<()> {
     let dock = Dock::new(&renderer)?;
     let island = Island::new(&renderer)?;
     let taskbar = Taskbar::new(&renderer)?;
+    let start = StartMenu::new(&renderer)?;
+    START_WINDOW.set(start.glass.hwnd.0 as isize);
     let mut app = App {
         renderer,
         config,
@@ -219,6 +273,7 @@ pub fn start() -> Result<()> {
         dock,
         island,
         taskbar,
+        start,
         fullscreen_polled: false,
         fullscreen_announced: false,
         taskbar_error: None,
@@ -314,8 +369,67 @@ fn menu(owner: HWND, lparam: LPARAM) {
     }
 }
 
+/// Input and focus changes for the Start menu's window. `None` leaves the
+/// message to be handled like any other panel's.
+fn start_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<bool> {
+    match message {
+        // This can arrive while one of our own calls is still running, so the
+        // menu is closed from a posted message instead.
+        WM_ACTIVATE => {
+            if wparam as u32 & 0xffff == WA_INACTIVE {
+                let _ = unsafe {
+                    PostMessageW(Some(hwnd), start::DISMISS_MESSAGE, WPARAM(0), LPARAM(0))
+                };
+            }
+            // Windows gives the window the keyboard in the default handling.
+            return Some(false);
+        }
+        start::DISMISS_MESSAGE => {
+            with(|app| {
+                // It may have taken the keyboard back since.
+                if unsafe { GetForegroundWindow() } == hwnd {
+                    return Ok(());
+                }
+                app.start.close()
+            });
+        }
+        start::REFRESH_MESSAGE => {
+            with(|app| app.start.refresh_apps(&app.renderer, &app.theme));
+        }
+        // Alt+F4 must not destroy the window.
+        WM_CLOSE => {
+            with(|app| app.start.dismiss());
+        }
+        WM_KEYDOWN | WM_CHAR | WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP => {
+            match with(|app| app.start_input(message, wparam, lparam)) {
+                Some(Reply::Open(path)) => {
+                    // Launched while the menu still has the foreground, so that
+                    // the new window may take it. The app is not borrowed:
+                    // launching can pump messages.
+                    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+                    dock::open(&path);
+                    with(|app| app.start.close());
+                }
+                Some(Reply::Dismiss) => {
+                    with(|app| app.start.dismiss());
+                }
+                Some(Reply::Stay) | None => {}
+            }
+        }
+        // No right-click menu here.
+        WM_RBUTTONUP => {}
+        _ => return None,
+    }
+    Some(true)
+}
+
 /// Returns `true` if the message is fully handled.
 pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
+    if hwnd.0 as isize == START_WINDOW.get() {
+        if let Some(handled) = start_message(hwnd, message, wparam, lparam) {
+            return handled;
+        }
+    }
     if message == SHELL_HOOK.get() {
         with(|app| app.taskbar.update(&app.renderer, &app.theme));
         return true;

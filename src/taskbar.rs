@@ -302,13 +302,14 @@ impl Taskbar {
         self.render(renderer, theme)
     }
 
-    pub fn click(&mut self, x: f32, y: f32) {
+    /// Returns `true` for the Start button, which is the caller's to act on.
+    pub fn click(&mut self, x: f32, y: f32) -> bool {
         match self.layout().hit(x, y) {
-            Some(Target::Start) => windows_list::windows_key(None),
-            Some(Target::QuickSettings) => windows_list::windows_key(Some('a')),
-            Some(Target::Clock) => windows_list::windows_key(Some('n')),
+            Some(Target::Start) => return true,
+            Some(Target::QuickSettings) => windows_list::windows_key('a'),
+            Some(Target::Clock) => windows_list::windows_key('n'),
             Some(Target::App(index)) => {
-                let Some(button) = self.buttons.get(index) else { return };
+                let Some(button) = self.buttons.get(index) else { return false };
                 // Read now: the poll may be half a second old.
                 match click_action(&button.windows, windows_list::foreground()) {
                     Action::Launch => dock::open(&button.launch),
@@ -318,6 +319,7 @@ impl Taskbar {
             }
             None => {}
         }
+        false
     }
 
     /// The app button under the pointer, if any.
