@@ -1,8 +1,8 @@
 # Vitrine
 
 A small glass shell for Windows 11, written in Rust: a dock, a dynamic island,
-a taskbar, a Start menu and settings for colors and wallpaper. Fast local file
-search is still to come.
+a taskbar, a Start menu and settings for colors and wallpaper.
+Fast local file search is still to come.
 
 ## Build (from WSL or Linux)
 
@@ -33,10 +33,13 @@ and `cargo test` work as usual.
 ## What it does
 
 - **Dock** along the bottom with your pinned items, magnified on hover.
-- **Island** at the top: a clock that opens into date, memory and battery.
+- **Island** at the top: a clock that opens into the date (and battery on a
+  laptop), and into tabs for weather, to-dos, notes and a focus timer.
 - **Taskbar** (off by default): replaces the Windows taskbar and the dock.
 - **Start menu**: pinned apps, your own groups and everything installed,
   filtered as you type. Opens from the taskbar.
+- **System figures and a media player** on the taskbar or dock, and the player
+  in the island.
 - Live blur and rounded glass, following Windows' light/dark and accent color
   until you choose your own. Solid when Windows transparency effects are off.
 - Hides while something is full-screen.
@@ -49,7 +52,7 @@ monitor only for now.
 | Page | What it changes |
 | --- | --- |
 | Appearance | Theme, glass color, accent color, glass opacity |
-| Taskbar and dock | Which bar is used, clock style, taskbar alignment and size, dock icon size and magnification |
+| Taskbar and dock | Which bar is used, clock style, taskbar alignment and size, the figures and player, the island's tabs, dock icon size and magnification |
 | Pinned apps | Add, reorder and remove pins |
 | Wallpaper | Pick from a folder, fit, per display, slideshow |
 
@@ -139,6 +142,48 @@ pin = %USERPROFILE%\Downloads
 group = Games | shell:AppsFolder\Valve.Steam
 ```
 
+## Figures and player
+
+Both sit on whichever bar is on: the taskbar, or the dock while the taskbar is
+off. The player is in the island too: its cover shows in the pill, and the card
+you get by pointing at the clock has the title and buttons. Each has a switch in
+the settings.
+
+- **CPU, GPU, RAM, VRAM** and network speed down and up, read once a second.
+  Click them for Task Manager. GPU is the busiest part of the busiest card, as
+  Task Manager counts it; network is the real adapters added together.
+- **Player**: appears while something is playing or paused, with its cover,
+  title, artist and previous, play or pause, and next. It works with whatever
+  reports to Windows' own media controls, which includes Spotify, Apple Music
+  and the common browsers. Click the cover or title to bring the player forward.
+  With several players, it follows the one Windows considers current.
+- A bar too narrow for both keeps the figures and drops the player.
+
+## Island tabs
+
+Point at the clock at the top and the island opens into a card with four tabs
+under it. Click one and the island grows into it; click elsewhere or press
+Escape to close. The settings can turn the tabs off.
+
+- **Weather**: today and the next four days. Type your city the first time; add
+  a state or country after a comma if the wrong one is found.
+- **To-do**: type a task and press Enter. Click a task to tick it off.
+- **Notes**: one page of plain text, saved as you type.
+- **Focus**: a timer of 15, 25 or 50 minutes with breaks between. It chimes and
+  opens when a stretch ends, and the island shows the time left while it runs.
+  It does not carry over if Vitrine quits.
+
+Tasks and notes are kept in `todos.txt` and `notes.txt` in
+`%APPDATA%\Vitrine`.
+
+### What leaves your computer
+
+Only the weather tab uses the network, and only once you have typed a city. It
+sends that name to [Open-Meteo](https://open-meteo.com) to find the place, then
+the place's coordinates to get the forecast, again after 15 minutes if the tab
+is opened. No account or key. Open-Meteo's free service is for non-commercial
+use.
+
 ## Design
 
 | Choice | Why |
@@ -153,12 +198,15 @@ group = Games | shell:AppsFolder\Valve.Steam
 | `glass.rs`, `draw.rs` | The reusable glass panel and drawing helpers |
 | `dock.rs`, `island.rs`, `taskbar.rs`, `start.rs` | The panels |
 | `menu.rs`, `settings.rs` | The right-click menu and the settings window |
+| `feed.rs`, `stats.rs`, `media.rs` | Reading the figures and what is playing, on a background thread |
+| `widgets.rs` | Drawing them on the bars |
+| `tools.rs`, `textbox.rs`, `clipboard.rs`, `weather.rs` | The island's tabs |
 | `wallpaper.rs`, `dialog.rs` | Windows' wallpaper setting and file pickers |
 | `apps.rs` | Reading the installed apps |
 | `native.rs` | Hiding and restoring the Windows taskbar |
 | `windows_list.rs` | Reading and controlling open windows |
 | `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
-| `buttons.rs`, `layout.rs`, `drag.rs`, `search.rs`, `spring.rs`, `config.rs`, `color.rs`, `clock.rs` | Plain logic with unit tests |
+| `buttons.rs`, `layout.rs`, `drag.rs`, `search.rs`, `spring.rs`, `config.rs`, `color.rs`, `clock.rs`, `edit.rs`, `todo.rs`, `focus.rs` | Plain logic with unit tests |
 | `theme.rs`, `icons.rs` | Colors and shell icons |
 
 Check the memory budget while it runs:
@@ -180,7 +228,7 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
      need to choose which to index, or keep part of the index on disk.
 3. **Start menu.** File results from the search index, and possibly opening on
    the Win key, which needs a low-level keyboard hook.
-4. **Island extras.** Media controls, volume, notifications.
+4. **Island extras.** Volume and notifications.
 5. **Personalization.** Fonts, sizes and rounding, and wallpapers that move.
 
 ## References

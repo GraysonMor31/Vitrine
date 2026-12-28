@@ -12,7 +12,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, IsZoomed, LoadCursorW, RegisterClassW, SystemParametersInfoW, GWL_EXSTYLE,
+    GetWindowRect, IsZoomed, LoadCursorW, RegisterClassW, SetWindowLongPtrW,
+    SystemParametersInfoW, GWL_EXSTYLE,
     GWL_STYLE, IDC_ARROW, MA_NOACTIVATE, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WINDOW_EX_STYLE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -49,6 +50,18 @@ pub fn create_overlay(title: PCWSTR) -> Result<HWND> {
 /// The same, but it can be activated, so it can be typed into.
 pub fn create_popup(title: PCWSTR) -> Result<HWND> {
     create(title, PANEL)
+}
+
+/// Lets a panel take focus when clicked, or stops it doing so.
+pub fn set_activatable(hwnd: HWND, yes: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let never = WS_EX_NOACTIVATE.0 as isize;
+        let next = if yes { style & !never } else { style | never };
+        if next != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
 }
 
 /// An ordinary application window, still drawn by the compositor.

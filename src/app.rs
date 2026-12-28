@@ -22,13 +22,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{self, Config, Setting};
 use crate::dialog::{self, Pick};
 use crate::dock::{self, Dock};
+use crate::feed::{Feed, FEED_MESSAGE};
 use crate::glass::Renderer;
 use crate::island::{Island, CLOCK_TIMER};
+use crate::media;
 use crate::menu::{self, MenuItem};
 use crate::settings::{self, Request, Settings};
 use crate::start::{self, Change, Naming, Reply, StartMenu, Subject};
 use crate::taskbar::{Taskbar, APPBAR_MESSAGE, POLL_TIMER};
 use crate::theme::{self, Theme};
+use crate::tools;
+use crate::widgets::{self, Click};
 use crate::win;
 use crate::{apps, native, search, wallpaper, windows_list};
 
@@ -42,6 +46,8 @@ struct App {
     taskbar: Taskbar,
     start: StartMenu,
     settings: Settings,
+    /// The figures and what is playing, read in the background.
+    feed: Feed,
     /// Everything is hidden while something is full-screen. Two sources report
     /// it and they do not always agree, so each keeps its own answer.
     fullscreen_polled: bool,
@@ -58,6 +64,7 @@ thread_local! {
     /// Known without borrowing the app, which may be busy when focus changes.
     static START_WINDOW: Cell<isize> = const { Cell::new(0) };
     static SETTINGS_WINDOW: Cell<isize> = const { Cell::new(0) };
+    static ISLAND_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
 pub fn data_dir() -> PathBuf {
@@ -186,6 +193,7 @@ impl App {
         // It is placed and coloured when it opens.
         self.start.close()?;
         self.theme = theme::current(&self.config);
+        self.feed.want(self.config.stats, self.config.media);
         self.taskbar_error = None;
         if self.config.taskbar {
             if let Err(error) = self.taskbar.enable(&self.config, &self.theme) {
@@ -215,12 +223,14 @@ impl App {
     /// Takes on the colours as they are now set, without moving anything.
     fn recolor(&mut self) -> Result<()> {
         self.theme = theme::current(&self.config);
-        for panel in [&self.dock.glass, &self.island.glass, &self.taskbar.glass] {
+        for panel in [&self.dock.glass, &self.taskbar.glass] {
             panel.set_tint(self.theme.tint)?;
         }
         if !self.taskbar.active {
             self.dock.render(&self.renderer, &self.theme)?;
         }
+        // Its glass depends on whether a tab is open, which it settles itself.
+        self.island.configure(&self.config, &self.theme)?;
         self.island.render(&self.renderer, &self.theme)?;
         self.taskbar.render(&self.renderer, &self.theme)
     }
@@ -238,6 +248,10 @@ impl App {
             self.recolor()
         } else if changes.iter().all(|c| matches!(c, Setting::WallpaperFolder(_))) {
             Ok(())
+        } else if changes.iter().all(only_island) {
+            // A full refresh would disturb the tab being typed in.
+            self.island.configure(&self.config, &self.theme)?;
+            self.island.render(&self.renderer, &self.theme)
         } else {
             self.refresh()
         }
@@ -340,32 +354,28 @@ impl App {
             // Reads the pins back, which undoes an abandoned drag.
             return self.apply_lists();
         }
-        let Self { renderer, config, theme, dock, island, taskbar, start, .. } = self;
+        let Self { renderer, config, theme, dock, taskbar, start, feed, .. } = self;
         match message {
             WM_LBUTTONDOWN if on_dock => dock.press(x, y),
             WM_LBUTTONDOWN if on_bar => taskbar.press(x, y),
             WM_MOUSEMOVE if on_dock => dock.pointer_moved(x, y, renderer, theme)?,
             WM_MOUSEMOVE if on_bar => taskbar.pointer_moved(x, y, renderer, theme)?,
-            WM_MOUSEMOVE => island.pointer_moved(),
             WM_MOUSELEAVE if on_dock => dock.pointer_left(),
             WM_MOUSELEAVE if on_bar => taskbar.pointer_left(renderer, theme)?,
-            WM_MOUSELEAVE => island.pointer_left(),
             // A click on any other panel also closes the Start menu, after
             // acting, while the menu may still hold the foreground.
             WM_LBUTTONUP if on_dock => {
-                dock.click(x, y);
+                widget_clicked(dock.click(x, y), feed);
                 start.close()?;
             }
-            WM_LBUTTONUP if on_bar => {
-                if !taskbar.click(x, y) {
+            WM_LBUTTONUP if on_bar => match taskbar.click(x, y) {
+                Click::Start if start.open => start.dismiss()?,
+                Click::Start => start.open(config, theme, renderer)?,
+                click => {
+                    widget_clicked(click, feed);
                     start.close()?;
-                } else if start.open {
-                    start.dismiss()?;
-                } else {
-                    start.open(config, theme, renderer)?;
                 }
-            }
-            WM_LBUTTONUP => start.close()?,
+            },
             WM_MBUTTONUP if on_bar => {
                 if let Some(button) = taskbar.button_at(x, y) {
                     dock::open(&button.launch);
@@ -395,6 +405,58 @@ impl App {
         Ok(())
     }
 
+    /// Typing, pointing and clicking in the island.
+    fn island_input(&mut self, message: u32, wparam: usize, lparam: LPARAM) -> Result<()> {
+        let Self { renderer, theme, island, start, feed, .. } = self;
+        let (x, y) = win::pointer(lparam);
+        let save = match message {
+            WM_KEYDOWN => {
+                island.key(VIRTUAL_KEY(wparam as u16), renderer, theme)?;
+                None
+            }
+            WM_CHAR => island.character(wparam as u16, renderer, theme)?,
+            WM_LBUTTONDOWN => {
+                island.press(x, y, renderer, theme)?;
+                None
+            }
+            WM_LBUTTONUP => {
+                let save = match island.player_at(x, y) {
+                    Some(button) => {
+                        widget_clicked(Click::Media(button), feed);
+                        None
+                    }
+                    None => island.release(x, y, renderer, theme)?,
+                };
+                // As for a click on any other panel.
+                start.close()?;
+                save
+            }
+            WM_MOUSEMOVE => {
+                island.pointer_moved(x, y, renderer, theme)?;
+                None
+            }
+            WM_MOUSELEAVE => {
+                island.pointer_left(renderer, theme)?;
+                None
+            }
+            WM_CAPTURECHANGED => {
+                island.capture_lost();
+                None
+            }
+            // The high word is signed, in units of 120 to a notch.
+            WM_MOUSEWHEEL => {
+                let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+                island.wheel(notches, renderer, theme)?;
+                None
+            }
+            _ => None,
+        };
+        match save {
+            Some(setting) => self.save(&[setting]),
+            None => Ok(()),
+        }
+    }
+
     /// Typing, pointing and clicking in the Start menu.
     fn start_input(&mut self, message: u32, wparam: usize, lparam: LPARAM) -> Result<Reply> {
         let Self { renderer, theme, start, .. } = self;
@@ -419,6 +481,15 @@ impl App {
             _ => {}
         }
         Ok(Reply::Stay)
+    }
+
+    /// Passes the latest figures and news of what is playing to the bars.
+    fn feed_changed(&mut self) -> Result<()> {
+        let latest = self.feed.latest();
+        let docked = !self.taskbar.active;
+        self.taskbar.take(latest.clone(), &self.renderer, &self.theme)?;
+        self.island.take(latest.clone(), &self.renderer, &self.theme)?;
+        self.dock.take(latest, docked, &self.renderer, &self.theme)
     }
 
     fn timer(&mut self, hwnd: HWND, id: usize) -> Result<()> {
@@ -452,12 +523,14 @@ pub fn start() -> Result<()> {
     let config = load_config();
     let theme = theme::current(&config);
     let dock = Dock::new(&renderer)?;
-    let island = Island::new(&renderer)?;
+    let island = Island::new(&renderer, data_dir())?;
+    ISLAND_WINDOW.set(island.glass.hwnd.0 as isize);
     let taskbar = Taskbar::new(&renderer)?;
     let start = StartMenu::new(&renderer)?;
     START_WINDOW.set(start.glass.hwnd.0 as isize);
     let settings = Settings::new(&renderer)?;
     SETTINGS_WINDOW.set(settings.glass.hwnd.0 as isize);
+    let feed = Feed::start(island.glass.hwnd);
     let mut app = App {
         renderer,
         config,
@@ -467,6 +540,7 @@ pub fn start() -> Result<()> {
         taskbar,
         start,
         settings,
+        feed,
         fullscreen_polled: false,
         fullscreen_announced: false,
         taskbar_error: None,
@@ -478,8 +552,50 @@ pub fn start() -> Result<()> {
 
 pub fn stop() {
     if let Some(mut app) = APP.with(|slot| slot.borrow_mut().take()) {
+        app.island.flush();
         app.taskbar.disable();
     }
+}
+
+/// Carries out a click on the player or the figures.
+fn widget_clicked(click: Click, feed: &Feed) {
+    use widgets::Button;
+    match click {
+        Click::Media(Button::Previous) => feed.send(media::Command::Previous),
+        Click::Media(Button::PlayPause) => feed.send(media::Command::PlayPause),
+        Click::Media(Button::Next) => feed.send(media::Command::Next),
+        Click::Media(Button::Open) => {
+            if let Some(playing) = feed.latest().playing {
+                open_player(&playing.app);
+            }
+        }
+        Click::Stats => dock::open("taskmgr.exe"),
+        Click::Done | Click::Start => {}
+    }
+}
+
+/// Brings the player's window forward, or opens the player if it has none.
+fn open_player(app: &str) {
+    if let Some(window) = windows_list::player(app) {
+        windows_list::activate(window);
+        return;
+    }
+    let entry = format!("shell:AppsFolder\\{app}");
+    if apps::exists(&entry) {
+        dock::open(&entry);
+    }
+}
+
+/// Changes that only the island shows.
+fn only_island(change: &Setting) -> bool {
+    matches!(
+        change,
+        Setting::IslandTabs(_)
+            | Setting::WeatherCity(_)
+            | Setting::WeatherUnits(_)
+            | Setting::FocusMinutes(_)
+            | Setting::BreakMinutes(_)
+    )
 }
 
 /// Changes that only repaint.
@@ -913,6 +1029,38 @@ fn start_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Opt
     Some(true)
 }
 
+/// Input and focus changes for the island's window. `None` leaves the message
+/// to be handled like any other panel's.
+fn island_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<bool> {
+    match message {
+        // As for the Start menu: acted on from a posted message.
+        WM_ACTIVATE => {
+            if wparam as u32 & 0xffff == WA_INACTIVE {
+                let _ = unsafe {
+                    PostMessageW(Some(hwnd), tools::DISMISS_MESSAGE, WPARAM(0), LPARAM(0))
+                };
+            }
+            return Some(false);
+        }
+        tools::DISMISS_MESSAGE => {
+            with(|app| app.island.dismiss(&app.renderer, &app.theme));
+        }
+        tools::WEATHER_MESSAGE => {
+            with(|app| app.island.weather_arrived(&app.renderer, &app.theme));
+        }
+        WM_KEYDOWN | WM_CHAR | WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN
+        | WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            with(|app| app.island_input(message, wparam, lparam));
+        }
+        // Alt+F4 must not destroy the window.
+        WM_CLOSE => {}
+        // The menu would take the keyboard and so close the open tab.
+        WM_RBUTTONUP if with(|app| Ok(app.island.open())) == Some(true) => {}
+        _ => return None,
+    }
+    Some(true)
+}
+
 /// Returns `true` if the message is fully handled.
 pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     if hwnd.0 as isize == START_WINDOW.get() {
@@ -922,6 +1070,11 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     }
     if hwnd.0 as isize == SETTINGS_WINDOW.get() {
         if let Some(handled) = settings_message(hwnd, message, wparam, lparam) {
+            return handled;
+        }
+    }
+    if hwnd.0 as isize == ISLAND_WINDOW.get() {
+        if let Some(handled) = island_message(hwnd, message, wparam, lparam) {
             return handled;
         }
     }
@@ -939,6 +1092,7 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
         return false;
     }
     match message {
+        FEED_MESSAGE => with(|app| app.feed_changed()).is_some(),
         WM_RBUTTONUP => {
             panel_menu(hwnd, lparam);
             true
@@ -951,6 +1105,10 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
         // Signing out or shutting down: the setting would outlive us.
         WM_ENDSESSION => {
             if wparam != 0 {
+                with(|app| {
+                    app.island.flush();
+                    Ok(())
+                });
                 native::restore();
             }
             true

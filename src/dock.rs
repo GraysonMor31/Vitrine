@@ -11,10 +11,13 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, SW_SHOWNORMAL
 
 use crate::config::Config;
 use crate::drag::{self, Drag};
+use crate::draw::fill;
+use crate::feed::Snapshot;
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{arrange, DockMetrics, Slot};
 use crate::spring::Spring;
 use crate::theme::Theme;
+use crate::widgets::{self, Change, Click, Painter, Shown};
 use crate::{apps, icons, win};
 
 const ANIMATION_TIMER: usize = 1;
@@ -37,6 +40,20 @@ pub struct Dock {
     last_tick: Option<Instant>,
     /// The pin being pressed or dragged, by path.
     drag: Option<Drag<String>>,
+    shown: Shown,
+    /// Pixels to a unit of the widgets, which grow a little with the icons.
+    unit: f32,
+    /// The part of the player, or the figures, under the pointer.
+    media_hover: Option<widgets::Button>,
+    stats_hover: bool,
+}
+
+/// Where everything in the dock is just now, in window pixels.
+struct Areas {
+    slots: Vec<Slot>,
+    panel: Bounds,
+    media: Option<Bounds>,
+    stats: Option<Bounds>,
 }
 
 impl Dock {
@@ -52,6 +69,10 @@ impl Dock {
             tracking: false,
             last_tick: None,
             drag: None,
+            shown: Shown::default(),
+            unit: 1.0,
+            media_hover: None,
+            stats_hover: false,
         })
     }
 
@@ -71,35 +92,88 @@ impl Dock {
             magnify: config.magnification,
         };
 
+        self.unit = s * (config.icon_size / 48.0).clamp(0.8, 1.4);
+        self.shown.want_stats = config.stats;
+        self.shown.want_media = config.media;
+        self.place()?;
+        self.glass.set_tint(theme.tint)
+    }
+
+    /// Sizes the window for what is in the dock and puts it at the bottom.
+    fn place(&mut self) -> Result<()> {
+        let s = self.scale;
         let work = win::work_area()?;
         let headroom = self.metrics.icon * self.metrics.magnify + 4.0 * s;
-        let width = self.metrics.max_width(self.pins.len()).ceil();
+        let (left, right) = self.sides();
+        let width = (self.metrics.max_width(self.pins.len()) + left + right).ceil();
         let height = (self.metrics.panel_height() + headroom).ceil();
         self.window = (width, height);
         let x = work.left + (work.right - work.left - width as i32) / 2;
         let y = work.bottom - height as i32 - (8.0 * s) as i32;
-        self.glass.place(x, y, width as i32, height as i32)?;
-        self.glass.set_tint(theme.tint)
+        self.glass.place(x, y, width as i32, height as i32)
     }
 
-    fn slots(&self) -> (Vec<Slot>, Bounds) {
+    /// The room taken left of the icons, by the player, and right of them, by
+    /// the figures.
+    fn sides(&self) -> (f32, f32) {
+        let [media, stats] = self.shown.widths(self.unit);
+        let side = |width: f32| if width > 0.0 { width + self.metrics.pad } else { 0.0 };
+        (side(media), side(stats))
+    }
+
+    /// The middle of the icons, which the widgets may push off centre.
+    fn center(&self) -> f32 {
+        let (left, right) = self.sides();
+        (self.window.0 + left - right) / 2.0
+    }
+
+    fn areas(&self) -> Areas {
         let (slots, width) = arrange(
             &self.metrics,
             self.pins.len(),
-            self.window.0 / 2.0,
+            self.center(),
             self.pointer_x,
             self.hover.value,
         );
-        let height = self.metrics.panel_height();
+        let (left, right) = self.sides();
+        let (width, height) = (left + width + right, self.metrics.panel_height());
         let panel = Bounds {
             x: (self.window.0 - width) / 2.0,
             y: self.window.1 - height,
             w: width,
             h: height,
         };
-        (slots, panel)
+        let h = widgets::HEIGHT * self.unit;
+        let [media_width, stats_width] = self.shown.widths(self.unit);
+        let widget = |x: f32, w: f32| {
+            (w > 0.0).then(|| Bounds { x, y: panel.y + (panel.h - h) / 2.0, w, h })
+        };
+        let pad = self.metrics.pad;
+        Areas {
+            slots,
+            panel,
+            media: widget(panel.x + pad, media_width),
+            stats: widget(panel.x + panel.w - pad - stats_width, stats_width),
+        }
     }
 
+    /// New figures, or news of what is playing.
+    pub fn take(
+        &mut self,
+        latest: Snapshot,
+        visible: bool,
+        renderer: &Renderer,
+        theme: &Theme,
+    ) -> Result<()> {
+        let change = self.shown.take(latest);
+        if !visible || change == Change::Nothing {
+            return Ok(());
+        }
+        if change == Change::Layout {
+            self.place()?;
+        }
+        self.render(renderer, theme)
+    }
     fn radius(&self) -> f32 {
         18.0 * self.scale
     }
@@ -110,7 +184,7 @@ impl Dock {
     }
 
     pub fn render(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
-        let (slots, panel) = self.slots();
+        let Areas { slots, panel, media, stats } = self.areas();
         let radius = self.radius();
         self.glass.set_panel(panel, radius)?;
 
@@ -125,9 +199,27 @@ impl Dock {
         let baseline = self.baseline();
         let texture = (self.metrics.icon * (1.0 + self.metrics.magnify)).ceil() as i32;
         let hairline = self.scale.max(1.0);
-        let pins = &mut self.pins;
+        let Self { pins, shown, media_hover, stats_hover, unit, .. } = self;
+        let (u, pad) = (*unit, self.metrics.pad);
         self.glass.draw(|target| {
             draw_rim(target, panel, radius, theme.rim, hairline)?;
+
+            let painter = Painter { target, renderer, theme, u };
+            let Shown { latest, cover, .. } = shown;
+            // A hairline between each widget and the icons.
+            let divider = |x: f32| {
+                let line = Bounds { x, y: panel.y + pad, w: hairline, h: panel.h - pad * 2.0 };
+                fill(target, line, 0.0, theme.hover)
+            };
+            if let (Some(area), Some(playing)) = (media, &latest.playing) {
+                divider(area.x + area.w + pad)?;
+                painter.media(area, playing, *media_hover, cover)?;
+            }
+            if let Some(area) = stats {
+                divider(area.x - pad)?;
+                painter.stats(area, latest, *stats_hover)?;
+            }
+
             for (pin, slot) in pins.iter_mut().zip(&slots) {
                 let icon = pin.icon.get_or_insert_with(|| {
                     icons::load(target, &renderer.wic, &pin.path, texture).ok()
@@ -176,10 +268,28 @@ impl Dock {
             self.tracking = true;
         }
         let slack = drag::SLACK * self.scale;
+        // Over a widget the icons rest, so that it holds still to be clicked.
+        let areas = self.areas();
+        let dragging = self.drag.as_ref().is_some_and(|held| held.moving);
+        let media = areas.media.filter(|_| !dragging);
+        let media = media.and_then(|area| widgets::media_hit(area, self.unit, x, y));
+        let stats = !dragging && areas.stats.is_some_and(|area| area.contains(x, y));
+        let lit = media != self.media_hover || stats != self.stats_hover;
+        (self.media_hover, self.stats_hover) = (media, stats);
+        if media.is_some() || stats {
+            if self.hover.target != 0.0 {
+                self.hover.target = 0.0;
+                self.animate();
+            }
+            if lit && self.last_tick.is_none() {
+                self.render(renderer, theme)?;
+            }
+            return Ok(());
+        }
         let moved = self.drag.as_mut().is_some_and(|held| held.follow(x, y, slack)) && self.carry(x);
         // Windows can repeat a move when the input region changes; repainting
         // for it would change the region again, forever.
-        if x == self.pointer_x && self.hover.target == 1.0 && !moved {
+        if x == self.pointer_x && self.hover.target == 1.0 && !moved && !lit {
             return Ok(());
         }
         self.pointer_x = x;
@@ -196,6 +306,7 @@ impl Dock {
 
     pub fn pointer_left(&mut self) {
         self.tracking = false;
+        (self.media_hover, self.stats_hover) = (None, false);
         self.hover.target = 0.0;
         self.animate();
     }
@@ -217,7 +328,7 @@ impl Dock {
 
     /// The pin whose icon is under the pointer.
     fn pin_at(&self, x: f32, y: f32) -> Option<&Pin> {
-        let (slots, _) = self.slots();
+        let slots = self.areas().slots;
         let baseline = self.baseline();
         let hit = slots.iter().position(|slot| {
             x >= slot.left && x < slot.left + slot.size && y >= baseline - slot.size && y <= baseline
@@ -225,12 +336,22 @@ impl Dock {
         hit.and_then(|index| self.pins.get(index))
     }
 
-    pub fn click(&self, x: f32, y: f32) {
+    /// Opens the pin clicked, or says what the caller is to do about a widget.
+    pub fn click(&self, x: f32, y: f32) -> Click {
+        let areas = self.areas();
+        if let Some(button) =
+            areas.media.and_then(|area| widgets::media_hit(area, self.unit, x, y))
+        {
+            return Click::Media(button);
+        }
+        if areas.stats.is_some_and(|area| area.contains(x, y)) {
+            return Click::Stats;
+        }
         if let Some(pin) = self.pin_at(x, y) {
             open(&pin.path);
         }
+        Click::Done
     }
-
     /// The button went down: perhaps the start of a drag.
     pub fn press(&mut self, x: f32, y: f32) {
         let Some(pin) = self.pin_at(x, y) else { return };
@@ -245,8 +366,7 @@ impl Dock {
             return false;
         };
         // Judged by where the icons rest, which magnifying does not disturb.
-        let (slots, _) =
-            arrange(&self.metrics, self.pins.len(), self.window.0 / 2.0, x, 0.0);
+        let (slots, _) = arrange(&self.metrics, self.pins.len(), self.center(), x, 0.0);
         let resting: Vec<Bounds> = slots
             .iter()
             .map(|slot| Bounds { x: slot.left, y: 0.0, w: slot.size, h: 0.0 })

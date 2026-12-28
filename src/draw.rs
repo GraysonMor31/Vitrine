@@ -3,11 +3,13 @@
 use windows::core::{w, Result};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
+    ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -29,6 +31,24 @@ pub fn font(
             w!("Segoe UI Variable Display"),
             None,
             weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("en-us"),
+        )?;
+        style.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        style.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        Ok(style)
+    }
+}
+
+/// Windows' own symbols, such as play and pause, centred like [`font`].
+pub fn symbols(dwrite: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let style = dwrite.CreateTextFormat(
+            w!("Segoe Fluent Icons"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
@@ -85,8 +105,30 @@ pub fn text(
     Ok(())
 }
 
-pub fn fill(
+/// Like [`text`], with emoji in their own colours.
+pub fn colored(
     target: &ID2D1RenderTarget,
+    value: &str,
+    style: &IDWriteTextFormat,
+    area: Bounds,
+    color: D2D1_COLOR_F,
+) -> Result<()> {
+    let wide: Vec<u16> = value.encode_utf16().collect();
+    unsafe {
+        let brush = target.CreateSolidColorBrush(&color, None)?;
+        target.DrawText(
+            &wide,
+            style,
+            &area.rect(),
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    Ok(())
+}
+
+pub fn fill(    target: &ID2D1RenderTarget,
     area: Bounds,
     radius: f32,
     color: D2D1_COLOR_F,

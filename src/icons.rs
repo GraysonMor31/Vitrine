@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapAlphaChannelOption,
     WICBitmapDitherTypeNone, WICBitmapIgnoreAlpha, WICBitmapInterpolationModeFant,
     WICBitmapPaletteTypeCustom, WICBitmapUsePremultipliedAlpha, WICDecodeMetadataCacheOnDemand,
+    WICRect,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
@@ -38,6 +39,46 @@ pub fn thumbnail(
     // A preview is opaque, whatever its spare channel holds.
     image(target, wic, path, size, flags, WICBitmapIgnoreAlpha)
         .or_else(|_| decode(target, wic, path, size))
+}
+
+/// The middle square of a picture held in memory, `size` pixels a side.
+pub fn square(
+    target: &ID2D1RenderTarget,
+    wic: &IWICImagingFactory,
+    bytes: &[u8],
+    size: u32,
+) -> Result<ID2D1Bitmap> {
+    unsafe {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder =
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        let side = width.min(height);
+        let middle = WICRect {
+            X: ((width - side) / 2) as i32,
+            Y: ((height - side) / 2) as i32,
+            Width: side as i32,
+            Height: side as i32,
+        };
+        let cropped = wic.CreateBitmapClipper()?;
+        cropped.Initialize(&frame, &middle)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&cropped, size, size, WICBitmapInterpolationModeFant)?;
+
+        let converter = wic.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        target.CreateBitmapFromWicBitmap(&converter, None)
+    }
 }
 
 /// Reads a picture, scaled down as it is read to just cover `size`.

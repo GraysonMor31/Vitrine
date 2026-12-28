@@ -145,6 +145,23 @@ fn package_app_id(process: u32) -> Option<String> {
     }
 }
 
+/// Whether a window belongs to the media player Windows calls `player`: an
+/// application id, or for some desktop programs a file name, with or without
+/// `.exe`.
+fn is_player(player: &str, window: &OpenWindow) -> bool {
+    let file = window.exe.rsplit('\\').next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    window.app_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(player))
+        || (!file.is_empty()
+            && (file.eq_ignore_ascii_case(player) || stem.eq_ignore_ascii_case(player)))
+}
+
+/// The front-most window of a media player, if it has one.
+pub fn player(player: &str) -> Option<isize> {
+    let open = WindowList::default().read();
+    open.iter().find(|window| is_player(player, window)).map(|window| window.id)
+}
+
 pub fn foreground() -> isize {
     unsafe { GetForegroundWindow() }.0 as isize
 }
@@ -197,6 +214,19 @@ pub fn windows_key(letter: char) {
 mod tests {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
+    #[test]
+    fn a_player_is_found_by_id_or_program() {
+        let window = |exe: &str, id: Option<&str>| super::OpenWindow {
+            id: 1,
+            exe: exe.to_string(),
+            app_id: id.map(str::to_string),
+        };
+        let edge = window("C:\\Edge\\msedge.exe", Some("MSEdge"));
+        assert!(super::is_player("msedge", &edge));
+        assert!(super::is_player("Spotify.exe", &window("C:\\a\\Spotify.exe", None)));
+        assert!(!super::is_player("Spotify.exe", &edge));
+        assert!(!super::is_player("", &window("", None)));
+    }
     /// Changes nothing. Run with `-- --ignored --nocapture` to see which
     /// windows would get a button.
     #[test]

@@ -28,6 +28,19 @@ taskbar = false
 taskbar_size = 48
 # center, or left like classic Windows
 taskbar_align = center
+# processor, graphics, memory and network figures on the taskbar or dock
+stats = true
+# what is playing, with buttons, on the taskbar or dock
+media = true
+# weather, to-dos, notes and a focus timer as tabs in the island
+island_tabs = true
+# The city the weather is for is typed in the island, and written here as
+# 'weather_city = name'. Nothing is sent anywhere until then.
+# auto, celsius or fahrenheit
+weather_units = auto
+# minutes of work and of rest on the focus timer
+focus_minutes = 25
+break_minutes = 5
 # Start menu groups are lines of the form 'group = Name | app'. The Start menu
 # writes them: right-click an app there.
 
@@ -56,7 +69,26 @@ impl ThemeChoice {
     }
 }
 
-/// One value the settings window can change.
+/// What temperatures are given in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Units {
+    /// As the Windows region measures.
+    Auto,
+    Celsius,
+    Fahrenheit,
+}
+
+impl Units {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Celsius => "celsius",
+            Self::Fahrenheit => "fahrenheit",
+        }
+    }
+}
+
+/// One value the settings window or island can change.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Setting {
     Theme(ThemeChoice),
@@ -71,6 +103,13 @@ pub enum Setting {
     Taskbar(bool),
     TaskbarSize(f32),
     TaskbarAlign(Align),
+    Stats(bool),
+    Media(bool),
+    IslandTabs(bool),
+    WeatherCity(String),
+    WeatherUnits(Units),
+    FocusMinutes(u32),
+    BreakMinutes(u32),
     WallpaperFolder(String),
 }
 
@@ -89,6 +128,13 @@ impl Setting {
             Self::Taskbar(value) => ("taskbar", value.to_string()),
             Self::TaskbarSize(value) => ("taskbar_size", format!("{value:.0}")),
             Self::TaskbarAlign(value) => ("taskbar_align", value.name().to_string()),
+            Self::Stats(value) => ("stats", value.to_string()),
+            Self::Media(value) => ("media", value.to_string()),
+            Self::IslandTabs(value) => ("island_tabs", value.to_string()),
+            Self::WeatherCity(value) => ("weather_city", value.clone()),
+            Self::WeatherUnits(value) => ("weather_units", value.name().to_string()),
+            Self::FocusMinutes(value) => ("focus_minutes", value.to_string()),
+            Self::BreakMinutes(value) => ("break_minutes", value.to_string()),
             Self::WallpaperFolder(value) => ("wallpaper_folder", value.clone()),
         }
     }
@@ -105,6 +151,13 @@ impl Setting {
             Self::Taskbar(value) => config.taskbar = *value,
             Self::TaskbarSize(value) => config.taskbar_size = *value,
             Self::TaskbarAlign(value) => config.taskbar_align = *value,
+            Self::Stats(value) => config.stats = *value,
+            Self::Media(value) => config.media = *value,
+            Self::IslandTabs(value) => config.island_tabs = *value,
+            Self::WeatherCity(value) => config.weather_city = value.clone(),
+            Self::WeatherUnits(value) => config.weather_units = *value,
+            Self::FocusMinutes(value) => config.focus_minutes = *value,
+            Self::BreakMinutes(value) => config.break_minutes = *value,
             Self::WallpaperFolder(value) => config.wallpaper_folder = Some(value.clone()),
         }
     }
@@ -125,6 +178,16 @@ pub struct Config {
     /// Its height at 96 DPI.
     pub taskbar_size: f32,
     pub taskbar_align: Align,
+    /// Show the system figures, and what is playing.
+    pub stats: bool,
+    pub media: bool,
+    /// Offer weather, to-dos, notes and a focus timer in the island.
+    pub island_tabs: bool,
+    /// Empty until one has been typed.
+    pub weather_city: String,
+    pub weather_units: Units,
+    pub focus_minutes: u32,
+    pub break_minutes: u32,
     /// Paths as written; expand with [`expand_env`] before use.
     pub pins: Vec<String>,
     /// Start menu groups, one `(name, path as written)` per member.
@@ -145,6 +208,13 @@ impl Default for Config {
             taskbar: false,
             taskbar_size: 48.0,
             taskbar_align: Align::Center,
+            stats: true,
+            media: true,
+            island_tabs: true,
+            weather_city: String::new(),
+            weather_units: Units::Auto,
+            focus_minutes: 25,
+            break_minutes: 5,
             pins: Vec::new(),
             groups: Vec::new(),
         }
@@ -212,6 +282,19 @@ pub fn parse(text: &str) -> Config {
                     _ => Align::Center,
                 }
             }
+            "stats" => config.stats = value == "true",
+            "media" => config.media = value == "true",
+            "island_tabs" => config.island_tabs = value == "true",
+            "weather_city" => config.weather_city = value.to_string(),
+            "weather_units" => {
+                config.weather_units = match value {
+                    "celsius" => Units::Celsius,
+                    "fahrenheit" => Units::Fahrenheit,
+                    _ => Units::Auto,
+                }
+            }
+            "focus_minutes" => set_minutes(&mut config.focus_minutes, value),
+            "break_minutes" => set_minutes(&mut config.break_minutes, value),
             "pin" if !value.is_empty() => config.pins.push(unquoted(value).to_string()),
             "group" => {
                 if let Some((name, path)) = split_group(value) {
@@ -222,6 +305,12 @@ pub fn parse(text: &str) -> Config {
         }
     }
     config
+}
+
+fn set_minutes(field: &mut u32, value: &str) {
+    if let Ok(minutes) = value.parse::<u32>() {
+        *field = minutes.clamp(1, 180);
+    }
 }
 
 /// Returns `text` with `key` set to `value`, keeping comments and other lines.

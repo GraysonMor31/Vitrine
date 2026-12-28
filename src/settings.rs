@@ -533,6 +533,28 @@ impl Settings {
         let size = config.taskbar_size;
         let fraction = (size - 36.0) / 36.0;
         page.slider("Taskbar size", format!("{size:.0}"), fraction, Slider::TaskbarSize);
+        page.heading("Widgets");
+        page.note("On the taskbar, or the dock. The player is in the island too.");
+        page.row(
+            34.0,
+            6.0,
+            toggle("CPU, GPU, memory and network", config.stats),
+            Some(Act::Set(Setting::Stats(!config.stats))),
+        );
+        page.row(
+            34.0,
+            6.0,
+            toggle("Player for what is playing", config.media),
+            Some(Act::Set(Setting::Media(!config.media))),
+        );
+        page.heading("Island");
+        page.note("Point at the clock at the top for its tabs.");
+        page.row(
+            34.0,
+            6.0,
+            toggle("Weather, to-dos, notes and focus timer", config.island_tabs),
+            Some(Act::Set(Setting::IslandTabs(!config.island_tabs))),
+        );
         page.heading("Dock");
         page.note("Shown while the Vitrine taskbar is off.");
         let size = config.icon_size;
