@@ -23,14 +23,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_APP,
 };
 
-use crate::buttons::{arrange, click_action, Action, Button};
-use crate::config::{expand_env, Config};
+use crate::buttons::{arrange, click_action, Action, Button, Pin};
+use crate::config::Config;
 use crate::draw::{fill, font, text};
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{BarLayout, Target};
 use crate::theme::Theme;
 use crate::windows_list::{self, WindowList};
-use crate::{clock, dock, icons, native, win};
+use crate::{apps, clock, dock, icons, native, win};
 
 /// Sent by the shell to registered app bars.
 pub const APPBAR_MESSAGE: u32 = WM_APP + 1;
@@ -48,7 +48,7 @@ pub struct Taskbar {
     /// The screen space last reserved, to avoid re-announcing it.
     reserved: RECT,
     clock_24h: bool,
-    pins: Vec<String>,
+    pins: Vec<Pin>,
     buttons: Vec<Button>,
     windows: WindowList,
     foreground: isize,
@@ -104,11 +104,9 @@ impl Taskbar {
         }
 
         self.clock_24h = config.clock_24h;
-        self.pins = config
-            .pins
-            .iter()
-            .map(|raw| expand_env(raw, |name| std::env::var(name).ok()))
-            .filter(|path| std::path::Path::new(path).exists())
+        self.pins = apps::present(&config.pins)
+            .into_iter()
+            .map(|path| Pin { exe: apps::target(&path), path })
             .collect();
         self.icons.clear();
         self.read();

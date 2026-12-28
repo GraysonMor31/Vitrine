@@ -1,5 +1,6 @@
-//! The Start menu: a glass panel with a search box, the pinned apps and every
-//! installed app. Unlike the other panels it takes the keyboard while open.
+//! The Start menu: a glass panel with a search box, the pinned apps, the groups
+//! and every installed app. Unlike the other panels it takes the keyboard while
+//! open.
 
 use std::collections::HashMap;
 
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW, WM_APP,
 };
 
-use crate::config::{expand_env, Config};
+use crate::config::{self, Config};
 use crate::draw::{fade, fill, font, single_line, text, text_width};
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{Move, StartLayout};
@@ -34,8 +35,9 @@ pub const REFRESH_MESSAGE: u32 = WM_APP + 3;
 
 const WIDTH: f32 = 600.0;
 const HEIGHT: f32 = 660.0;
-/// Longest search, in characters. Far past any app name anyone types.
-const QUERY_LIMIT: usize = 48;
+/// Longest search or group name, in characters. Far past any app name anyone
+/// types.
+const TEXT_LIMIT: usize = 48;
 
 /// What the app should do after the menu has had some input.
 #[derive(Debug, PartialEq)]
@@ -44,6 +46,39 @@ pub enum Reply {
     /// Close and give the keyboard back to whoever had it.
     Dismiss,
     Open(String),
+    /// Save a name that was just typed.
+    Change(Change),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Change {
+    NewGroup { name: String, path: String },
+    RenameGroup { from: String, to: String },
+}
+
+/// What the search box is being used to name.
+pub enum Naming {
+    /// A new group, starting with the app at this path.
+    New(String),
+    Rename(String),
+}
+
+/// What a right click landed on.
+pub enum Subject {
+    App(App),
+    Group(String),
+}
+
+struct Group {
+    name: String,
+    apps: Vec<App>,
+}
+
+/// One numbered thing in the menu.
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    App(&'a App),
+    Group(&'a Group),
 }
 
 pub struct StartMenu {
@@ -55,6 +90,14 @@ pub struct StartMenu {
     apps: Vec<App>,
     pins: Vec<String>,
     pinned: Vec<App>,
+    /// Group names and member paths, as the settings have them.
+    members: Vec<(String, Vec<String>)>,
+    groups: Vec<Group>,
+    /// The group being looked into.
+    folder: Option<String>,
+    naming: Option<Naming>,
+    /// The name typed so far.
+    name: String,
     /// Indices into `apps` that match the query.
     results: Vec<usize>,
     query: String,
@@ -81,6 +124,11 @@ impl StartMenu {
             apps: Vec::new(),
             pins: Vec::new(),
             pinned: Vec::new(),
+            members: Vec::new(),
+            groups: Vec::new(),
+            folder: None,
+            naming: None,
+            name: String::new(),
             results: Vec::new(),
             query: String::new(),
             surrogate: None,
@@ -93,19 +141,25 @@ impl StartMenu {
         })
     }
 
+    /// Takes the pins and groups from the settings.
+    fn configure(&mut self, config: &Config) {
+        self.pins = apps::present(&config.pins);
+        self.members = config::gather(&config.groups)
+            .into_iter()
+            .map(|(name, paths)| (name, apps::present(&paths)))
+            .collect();
+    }
+
     /// Shows the menu above the taskbar and takes the keyboard.
     pub fn open(&mut self, config: &Config, theme: &Theme, renderer: &Renderer) -> Result<()> {
         if self.apps.is_empty() {
             self.apps = apps::installed()?;
         }
-        self.pins = config
-            .pins
-            .iter()
-            .map(|raw| expand_env(raw, |name| std::env::var(name).ok()))
-            .filter(|path| std::path::Path::new(path).exists())
-            .collect();
+        self.configure(config);
         self.query.clear();
         self.surrogate = None;
+        self.folder = None;
+        self.naming = None;
         self.pointer = (-1.0, -1.0);
         self.arrange();
 
@@ -174,9 +228,33 @@ impl StartMenu {
         Ok(())
     }
 
-    /// Rebuilds what is listed after the query or the apps change.
+    /// Shows changed pins and groups, staying where the user was.
+    pub fn update(&mut self, config: &Config, renderer: &Renderer, theme: &Theme) -> Result<()> {
+        if !self.open {
+            return Ok(());
+        }
+        self.configure(config);
+        let scroll = self.scroll;
+        self.arrange();
+        self.scroll = scroll.min(self.layout().max_scroll());
+        self.render(renderer, theme)
+    }
+
+    /// Rebuilds what is listed after the query, the apps or the settings change.
     fn arrange(&mut self) {
         self.pinned = search::pinned(&self.pins, &self.apps, apps::label);
+        self.groups = self
+            .members
+            .iter()
+            .map(|(name, paths)| Group {
+                name: name.clone(),
+                apps: search::members(paths, &self.apps, apps::label),
+            })
+            .filter(|group| !group.apps.is_empty())
+            .collect();
+        if self.current_folder().is_none() {
+            self.folder = None;
+        }
         self.results = search::filter(&self.apps, &self.query);
         let found = self.searching() && !self.results.is_empty();
         self.selected = found.then_some(0);
@@ -187,33 +265,62 @@ impl StartMenu {
         !self.query.trim().is_empty()
     }
 
-    /// The grid of pins gives way to the results while searching.
-    fn grid(&self) -> &[App] {
+    fn current_folder(&self) -> Option<&Group> {
+        self.folder.as_ref().and_then(|name| self.groups.iter().find(|group| group.name == *name))
+    }
+
+    /// The group on show, which a search covers over.
+    pub fn folder(&self) -> Option<&str> {
+        self.current_folder().filter(|_| !self.searching()).map(|group| group.name.as_str())
+    }
+
+    /// The size of each grid, and of the list if there is one.
+    fn shape(&self) -> ([usize; 2], Option<usize>) {
         if self.searching() {
-            &[]
+            ([0, 0], Some(self.results.len()))
+        } else if let Some(group) = self.current_folder() {
+            ([group.apps.len(), 0], None)
         } else {
-            &self.pinned
+            ([self.pinned.len(), self.groups.len()], Some(self.results.len()))
         }
     }
 
-    fn item(&self, index: usize) -> Option<&App> {
-        let grid = self.grid();
-        match index.checked_sub(grid.len()) {
-            None => grid.get(index),
-            Some(row) => self.results.get(row).and_then(|&i| self.apps.get(i)),
+    /// Everything on show, numbered as the layout numbers it.
+    fn items(&self) -> Vec<Item<'_>> {
+        let listed = self.results.iter().filter_map(|&i| self.apps.get(i)).map(Item::App);
+        if self.searching() {
+            listed.collect()
+        } else if let Some(group) = self.current_folder() {
+            group.apps.iter().map(Item::App).collect()
+        } else {
+            let pinned = self.pinned.iter().map(Item::App);
+            pinned.chain(self.groups.iter().map(Item::Group)).chain(listed).collect()
         }
     }
 
-    fn open_item(&self, index: Option<usize>) -> Reply {
-        match index.and_then(|index| self.item(index)) {
-            Some(app) => Reply::Open(app.path.clone()),
-            None => Reply::Stay,
+    fn headings(&self) -> Vec<String> {
+        if self.searching() {
+            let found = if self.results.is_empty() { "No apps found" } else { "Results" };
+            return vec![found.to_string()];
         }
+        if let Some(group) = self.current_folder() {
+            return vec![format!("‹   {}", group.name)];
+        }
+        let mut headings = Vec::new();
+        if !self.pinned.is_empty() {
+            headings.push("Pinned".to_string());
+        }
+        if !self.groups.is_empty() {
+            headings.push("Groups".to_string());
+        }
+        headings.push("All apps".to_string());
+        headings
     }
 
     fn layout(&self) -> StartLayout {
         let (width, height) = self.size;
-        StartLayout::new(width, height, self.grid().len(), self.results.len(), self.scale)
+        let (grids, list) = self.shape();
+        StartLayout::new(width, height, &grids, list, self.scale)
     }
 
     fn panel(&self) -> Bounds {
@@ -224,14 +331,92 @@ impl StartMenu {
         16.0 * self.scale
     }
 
+    /// Looks into a group.
+    fn enter(&mut self, name: String) {
+        self.folder = Some(name);
+        self.selected = Some(0);
+        self.scroll = 0.0;
+    }
+
+    /// Leaves a group for the front page, on that group's tile.
+    fn back(&mut self) {
+        let Some(name) = self.folder.take() else { return };
+        self.scroll = 0.0;
+        let position = self.groups.iter().position(|group| group.name == name);
+        self.selected = position.map(|at| self.pinned.len() + at);
+        if let Some(index) = self.selected {
+            self.scroll = self.layout().reveal(index, 0.0);
+        }
+    }
+
+    fn activate(
+        &mut self,
+        index: Option<usize>,
+        renderer: &Renderer,
+        theme: &Theme,
+    ) -> Result<Reply> {
+        let items = self.items();
+        match index.and_then(|index| items.get(index).copied()) {
+            Some(Item::App(app)) => return Ok(Reply::Open(app.path.clone())),
+            Some(Item::Group(group)) => {
+                let name = group.name.clone();
+                drop(items);
+                self.enter(name);
+                self.render(renderer, theme)?;
+            }
+            None => {}
+        }
+        Ok(Reply::Stay)
+    }
+
+    /// Turns the search box into a name field.
+    pub fn start_naming(
+        &mut self,
+        naming: Naming,
+        renderer: &Renderer,
+        theme: &Theme,
+    ) -> Result<()> {
+        self.name = match &naming {
+            Naming::New(_) => String::new(),
+            Naming::Rename(from) => from.clone(),
+        };
+        self.naming = Some(naming);
+        self.surrogate = None;
+        self.render(renderer, theme)
+    }
+
+    fn finish_naming(&mut self) -> Reply {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return Reply::Stay;
+        }
+        match self.naming.take() {
+            Some(Naming::New(path)) => Reply::Change(Change::NewGroup { name, path }),
+            Some(Naming::Rename(from)) => {
+                if self.folder.as_ref() == Some(&from) {
+                    self.folder = Some(name.clone());
+                }
+                Reply::Change(Change::RenameGroup { from, to: name })
+            }
+            None => Reply::Stay,
+        }
+    }
+
     /// A typed UTF-16 unit, including backspace.
     pub fn character(&mut self, unit: u16, renderer: &Renderer, theme: &Theme) -> Result<()> {
+        let naming = self.naming.is_some();
+        let field = if naming { &mut self.name } else { &mut self.query };
         match unit {
+            // With nothing left to erase, backspace leaves a group.
+            0x08 if !naming && field.is_empty() => {
+                self.back();
+                return self.render(renderer, theme);
+            }
             0x08 => {
-                self.query.pop();
+                field.pop();
             }
             // Ctrl+Backspace.
-            0x7f => self.query.clear(),
+            0x7f => field.clear(),
             0xd800..=0xdbff => {
                 self.surrogate = Some(unit);
                 return Ok(());
@@ -241,22 +426,44 @@ impl StartMenu {
                 let Some(Ok(typed)) = char::decode_utf16(units).next() else {
                     return Ok(());
                 };
-                let leading_space = typed == ' ' && self.query.is_empty();
-                let full = self.query.chars().count() >= QUERY_LIMIT;
-                if typed.is_control() || leading_space || full {
+                let leading_space = typed == ' ' && field.is_empty();
+                let full = field.chars().count() >= TEXT_LIMIT;
+                // `|` divides a group's name from its path in the settings.
+                let divider = naming && typed == '|';
+                if typed.is_control() || leading_space || full || divider {
                     return Ok(());
                 }
-                self.query.push(typed);
+                field.push(typed);
             }
         }
-        self.arrange();
+        if !naming {
+            self.arrange();
+        }
         self.render(renderer, theme)
     }
 
     pub fn key(&mut self, key: VIRTUAL_KEY, renderer: &Renderer, theme: &Theme) -> Result<Reply> {
+        if self.naming.is_some() {
+            match key {
+                VK_ESCAPE => self.naming = None,
+                VK_RETURN => {
+                    let reply = self.finish_naming();
+                    self.render(renderer, theme)?;
+                    return Ok(reply);
+                }
+                _ => return Ok(Reply::Stay),
+            }
+            self.render(renderer, theme)?;
+            return Ok(Reply::Stay);
+        }
         let direction = match key {
+            VK_ESCAPE if self.folder().is_some() => {
+                self.back();
+                self.render(renderer, theme)?;
+                return Ok(Reply::Stay);
+            }
             VK_ESCAPE => return Ok(Reply::Dismiss),
-            VK_RETURN => return Ok(self.open_item(self.selected)),
+            VK_RETURN => return self.activate(self.selected, renderer, theme),
             VK_UP => Move::Up,
             VK_DOWN => Move::Down,
             VK_LEFT => Move::Left,
@@ -273,8 +480,37 @@ impl StartMenu {
         Ok(Reply::Stay)
     }
 
-    pub fn click(&self, x: f32, y: f32) -> Reply {
-        self.open_item(self.layout().hit(x, y, self.scroll))
+    pub fn click(
+        &mut self,
+        x: f32,
+        y: f32,
+        renderer: &Renderer,
+        theme: &Theme,
+    ) -> Result<Reply> {
+        // Clicking away from the name field gives up on the name.
+        if self.naming.take().is_some() {
+            self.render(renderer, theme)?;
+            return Ok(Reply::Stay);
+        }
+        let layout = self.layout();
+        if self.folder().is_some() && layout.heading_at(x, y, self.scroll).is_some() {
+            self.back();
+            self.render(renderer, theme)?;
+            return Ok(Reply::Stay);
+        }
+        self.activate(layout.hit(x, y, self.scroll), renderer, theme)
+    }
+
+    /// What a right click at this point is about.
+    pub fn subject_at(&self, x: f32, y: f32) -> Option<Subject> {
+        if self.naming.is_some() {
+            return None;
+        }
+        let index = self.layout().hit(x, y, self.scroll)?;
+        Some(match self.items().get(index).copied()? {
+            Item::App(app) => Subject::App(app.clone()),
+            Item::Group(group) => Subject::Group(group.name.clone()),
+        })
     }
 
     pub fn pointer_moved(
@@ -334,13 +570,20 @@ impl StartMenu {
         let panel = self.panel();
         let radius = self.radius();
         let s = self.scale;
-        let searching = self.searching();
+        let headings = self.headings();
+        let (typing, hint) = match self.naming {
+            Some(_) => (self.name.clone(), "Name the group, then press Enter"),
+            None => (self.query.clone(), "Type to search apps"),
+        };
+        let selected = self.selected;
+        let scroll = self.scroll;
 
-        let Self { glass, apps, pinned, results, query, selected, scroll, icons, .. } = self;
-        let grid: &[App] = if searching { &[] } else { pinned };
+        // Taken out so that drawing can fill it while the items are borrowed.
+        let mut cache = std::mem::take(&mut self.icons);
+        let items = self.items();
         let dwrite = &renderer.dwrite;
 
-        glass.draw(|target| {
+        let drawn = self.glass.draw(|target| {
             draw_rim(target, panel, radius, theme.rim, s.max(1.0))?;
 
             let style = |size: f32, weight| {
@@ -368,14 +611,14 @@ impl StartMenu {
             };
             fill(target, line, s, theme.accent)?;
             let inside = Bounds { x: search.x + 14.0 * s, w: search.w - 28.0 * s, ..search };
-            let typed = if query.is_empty() {
+            let typed = if typing.is_empty() {
                 // Set back from the caret, which would cross the first letter.
-                let hint = Bounds { x: inside.x + 4.0 * s, w: inside.w - 4.0 * s, ..inside };
-                text(target, "Type to search apps", &field, hint, theme.subtle)?;
+                let after = Bounds { x: inside.x + 4.0 * s, w: inside.w - 4.0 * s, ..inside };
+                text(target, hint, &field, after, theme.subtle)?;
                 0.0
             } else {
-                text(target, query, &field, inside, theme.text)?;
-                text_width(dwrite, query, &field)?.min(inside.w)
+                text(target, &typing, &field, inside, theme.text)?;
+                text_width(dwrite, &typing, &field)?.min(inside.w)
             };
             let caret = Bounds {
                 x: inside.x + typed,
@@ -386,32 +629,21 @@ impl StartMenu {
             fill(target, caret, 0.0, theme.text)?;
 
             let view = layout.view;
+            let painter = Painter { target, renderer, theme, s };
             unsafe { target.PushAxisAlignedClip(&view.rect(), D2D1_ANTIALIAS_MODE_ALIASED) };
             let column = (|| {
-                let heading = |label: &str, area: Bounds| {
-                    let area = layout.on_screen(area, *scroll);
+                for (label, area) in headings.iter().zip(&layout.headings) {
+                    let area = layout.on_screen(*area, scroll);
                     let area = Bounds { x: area.x + 10.0 * s, ..area };
-                    text(target, label, &title, area, theme.subtle)
-                };
-                if let Some(area) = layout.pinned_title {
-                    heading("Pinned", area)?;
+                    text(target, label, &title, area, theme.subtle)?;
                 }
-                let label = match (searching, results.is_empty()) {
-                    (false, _) => "All apps",
-                    (true, false) => "Results",
-                    (true, true) => "No apps found",
-                };
-                heading(label, layout.list_title)?;
 
-                let listed = results.iter().filter_map(|&i| apps.get(i));
-                for (index, (app, area)) in
-                    grid.iter().chain(listed).zip(&layout.items).enumerate()
-                {
-                    let area = layout.on_screen(*area, *scroll);
+                for (index, (item, area)) in items.iter().zip(&layout.items).enumerate() {
+                    let area = layout.on_screen(*area, scroll);
                     if area.y + area.h <= view.y || area.y >= view.y + view.h {
                         continue;
                     }
-                    if *selected == Some(index) {
+                    if selected == Some(index) {
                         let inset = Bounds {
                             x: area.x + 2.0 * s,
                             y: area.y + s,
@@ -420,7 +652,7 @@ impl StartMenu {
                         };
                         fill(target, inset, 8.0 * s, theme.hover)?;
                     }
-                    let (edge, spot, words, font) = if layout.is_pinned(index) {
+                    let (spot, words, font) = if layout.is_tile(index) {
                         let edge = 32.0 * s;
                         let spot = Bounds {
                             x: area.x + (area.w - edge) / 2.0,
@@ -434,7 +666,7 @@ impl StartMenu {
                             w: area.w - 12.0 * s,
                             h: 22.0 * s,
                         };
-                        (edge, spot, words, &caption)
+                        (spot, words, &caption)
                     } else {
                         let edge = 24.0 * s;
                         let spot = Bounds {
@@ -446,14 +678,19 @@ impl StartMenu {
                         let left = spot.x + edge + 12.0 * s;
                         let words =
                             Bounds { x: left, w: area.x + area.w - left - 8.0 * s, ..area };
-                        (edge, spot, words, &name)
+                        (spot, words, &name)
                     };
-                    let texture = edge.ceil() as i32;
-                    let icon = icons.entry((app.path.clone(), texture)).or_insert_with(|| {
-                        icons::load(target, &renderer.wic, &app.path, texture).ok()
-                    });
-                    draw_icon(target, icon.as_ref(), spot, s, theme)?;
-                    text(target, &app.name, font, words, theme.text)?;
+                    let label = match *item {
+                        Item::App(app) => {
+                            painter.icon(&mut cache, &app.path, spot)?;
+                            &app.name
+                        }
+                        Item::Group(group) => {
+                            painter.folder(&mut cache, &group.apps, spot)?;
+                            &group.name
+                        }
+                    };
+                    text(target, label, font, words, theme.text)?;
                 }
                 Ok::<_, windows::core::Error>(())
             })();
@@ -466,35 +703,76 @@ impl StartMenu {
                 let length = (view.h * view.h / (view.h + max)).max(24.0 * s);
                 let thumb = Bounds {
                     x: view.x + view.w + 6.0 * s,
-                    y: view.y + (view.h - length) * (*scroll / max),
+                    y: view.y + (view.h - length) * (scroll / max),
                     w: 3.0 * s,
                     h: length,
                 };
                 fill(target, thumb, 1.5 * s, fade(theme.subtle, 0.6))?;
             }
             Ok(())
-        })
+        });
+        drop(items);
+        self.icons = cache;
+        drawn
     }
 }
 
-fn draw_icon(
-    target: &ID2D1RenderTarget,
-    icon: Option<&ID2D1Bitmap>,
-    spot: Bounds,
+type Icons = HashMap<(String, i32), Option<ID2D1Bitmap>>;
+
+/// What every icon is drawn with.
+struct Painter<'a> {
+    target: &'a ID2D1RenderTarget,
+    renderer: &'a Renderer,
+    theme: &'a Theme,
     s: f32,
-    theme: &Theme,
-) -> Result<()> {
-    match icon {
-        Some(bitmap) => unsafe {
-            target.DrawBitmap(
-                bitmap,
-                Some(&spot.rect()),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-            Ok(())
-        },
-        None => draw_rim(target, spot, spot.w / 4.0, theme.accent, s * 2.0),
+}
+
+impl Painter<'_> {
+    /// The shell's icon for `path`, or an outline where it has none.
+    fn icon(&self, cache: &mut Icons, path: &str, spot: Bounds) -> Result<()> {
+        let texture = spot.w.ceil() as i32;
+        let icon = cache.entry((path.to_string(), texture)).or_insert_with(|| {
+            icons::load(self.target, &self.renderer.wic, path, texture).ok()
+        });
+        match icon {
+            Some(bitmap) => unsafe {
+                self.target.DrawBitmap(
+                    &*bitmap,
+                    Some(&spot.rect()),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                Ok(())
+            },
+            None => {
+                let line = self.s * 2.0;
+                draw_rim(self.target, spot, spot.w / 4.0, self.theme.accent, line)
+            }
+        }
+    }
+
+    /// A tile holding the first four icons of a group.
+    fn folder(&self, cache: &mut Icons, apps: &[App], spot: Bounds) -> Result<()> {
+        let s = self.s;
+        let frame = Bounds {
+            x: spot.x - 3.0 * s,
+            y: spot.y - 3.0 * s,
+            w: spot.w + 6.0 * s,
+            h: spot.h + 6.0 * s,
+        };
+        fill(self.target, frame, 9.0 * s, self.theme.hover)?;
+        let edge = 14.0 * s;
+        let step = spot.w - edge;
+        for (at, app) in apps.iter().take(4).enumerate() {
+            let small = Bounds {
+                x: spot.x + (at % 2) as f32 * step,
+                y: spot.y + (at / 2) as f32 * step,
+                w: edge,
+                h: edge,
+            };
+            self.icon(cache, &app.path, small)?;
+        }
+        Ok(())
     }
 }

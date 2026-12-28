@@ -1,6 +1,8 @@
 //! The installed apps, as Windows' own "All apps" list has them: the shell's
 //! Applications folder, which covers both desktop programs and Store apps.
 
+use std::path::Path;
+
 use windows::core::{Interface, Result, HSTRING, PWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_FileDescription, PKEY_Link_TargetParsingPath};
@@ -11,6 +13,7 @@ use windows::Win32::UI::Shell::{
     SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 
+use crate::config::expand_env;
 use crate::search::{self, App};
 
 /// Takes ownership of a string the shell allocated.
@@ -60,12 +63,40 @@ pub fn installed() -> Result<Vec<App>> {
     Ok(apps)
 }
 
+fn item(path: &str) -> Option<IShellItem> {
+    unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }.ok()
+}
+
+/// Whether there is still something to open at `path`, which is a file system
+/// path or a `shell:` one.
+pub fn exists(path: &str) -> bool {
+    match path.get(..6) {
+        Some(start) if start.eq_ignore_ascii_case("shell:") => item(path).is_some(),
+        _ => Path::new(path).exists(),
+    }
+}
+
+/// Settings paths with variables expanded, less the ones that are gone.
+pub fn present<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .map(|raw| expand_env(raw, |name| std::env::var(name).ok()))
+        .filter(|path| exists(path))
+        .collect()
+}
+
+/// The program an installed app's shortcut starts, if that is all it does.
+pub fn target(path: &str) -> Option<String> {
+    if search::passes_arguments(path) {
+        return None;
+    }
+    property(&item(path)?, &PKEY_Link_TargetParsingPath)
+}
+
 /// What to call a pinned item that is not one of the installed apps: the
 /// program's own description, else the name Explorer shows.
 pub fn label(path: &str) -> String {
-    let item: Result<IShellItem> =
-        unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) };
-    item.ok()
+    item(path)
         .and_then(|item| {
             property(&item, &PKEY_FileDescription).or_else(|| name_of(&item, SIGDN_NORMALDISPLAY))
         })

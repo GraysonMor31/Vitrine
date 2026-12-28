@@ -1,6 +1,5 @@
 //! The dock: pinned items along the bottom, magnified under the pointer.
 
-use std::path::Path;
 use std::time::Instant;
 
 use windows::core::{w, Result, HSTRING, PCWSTR};
@@ -9,12 +8,12 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, SW_SHOWNORMAL};
 
-use crate::config::{expand_env, Config};
+use crate::config::Config;
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{arrange, DockMetrics, Slot};
 use crate::spring::Spring;
 use crate::theme::Theme;
-use crate::{icons, win};
+use crate::{apps, icons, win};
 
 const ANIMATION_TIMER: usize = 1;
 
@@ -53,11 +52,8 @@ impl Dock {
 
     /// Applies settings and positions the window. Also used when the screen changes.
     pub fn configure(&mut self, config: &Config, theme: &Theme) -> Result<()> {
-        self.pins = config
-            .pins
-            .iter()
-            .map(|raw| expand_env(raw, |name| std::env::var(name).ok()))
-            .filter(|path| Path::new(path).exists())
+        self.pins = apps::present(&config.pins)
+            .into_iter()
             .map(|path| Pin { path, icon: None })
             .collect();
 

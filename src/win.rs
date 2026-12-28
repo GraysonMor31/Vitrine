@@ -1,6 +1,6 @@
 //! Window creation and the small Win32 helpers shared by the panels.
 
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
     LoadCursorW, RegisterClassW, SetForegroundWindow, SystemParametersInfoW, TrackPopupMenu,
-    IDC_ARROW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SPI_GETWORKAREA,
+    HMENU, IDC_ARROW, MA_NOACTIVATE, MF_POPUP, MF_SEPARATOR, MF_STRING, SPI_GETWORKAREA,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_MOUSEACTIVATE,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
@@ -31,10 +31,30 @@ pub const MENU_QUIT: usize = 3;
 pub const MENU_TASKBAR: usize = 4;
 pub const MENU_NEW_WINDOW: usize = 5;
 pub const MENU_CLOSE_WINDOWS: usize = 6;
+pub const MENU_PIN: usize = 7;
+pub const MENU_UNPIN: usize = 8;
+pub const MENU_NEW_GROUP: usize = 9;
+pub const MENU_REMOVE_FROM_GROUP: usize = 10;
+pub const MENU_RENAME_GROUP: usize = 11;
+pub const MENU_DELETE_GROUP: usize = 12;
+/// Plus the group's position in the list.
+pub const MENU_GROUP: usize = 100;
 
 pub enum MenuItem {
-    Entry { id: usize, label: PCWSTR, checked: bool },
+    Entry { id: usize, label: HSTRING, checked: bool },
+    Submenu { label: HSTRING, items: Vec<MenuItem> },
     Separator,
+}
+
+impl MenuItem {
+    pub fn entry(id: usize, label: &str) -> Self {
+        Self::checked(id, label, false)
+    }
+
+    pub fn checked(id: usize, label: &str, checked: bool) -> Self {
+        // A lone ampersand would underline the next letter instead of showing.
+        Self::Entry { id, label: label.replace('&', "&&").into(), checked }
+    }
 }
 
 fn instance() -> Result<HINSTANCE> {
@@ -182,21 +202,32 @@ pub fn foreground_fills_screen() -> bool {
     }
 }
 
-/// Shows the right-click menu and returns the chosen `MENU_*` id, or 0.
-/// This runs its own message loop, so call it with no app state borrowed.
-pub fn context_menu(owner: HWND, items: &[MenuItem]) -> Result<usize> {
+/// Destroying the menu returned also destroys its submenus.
+fn build_menu(items: &[MenuItem]) -> Result<HMENU> {
     unsafe {
         let menu = CreatePopupMenu()?;
         for item in items {
-            match *item {
+            match item {
                 MenuItem::Entry { id, label, checked } => {
-                    let tick = if checked { MF_CHECKED } else { MF_STRING };
-                    AppendMenuW(menu, MF_STRING | tick, id, label)?;
+                    let tick = if *checked { MF_CHECKED } else { MF_STRING };
+                    AppendMenuW(menu, MF_STRING | tick, *id, label)?;
+                }
+                MenuItem::Submenu { label, items } => {
+                    let inner = build_menu(items)?;
+                    AppendMenuW(menu, MF_POPUP, inner.0 as usize, label)?;
                 }
                 MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?,
             }
         }
+        Ok(menu)
+    }
+}
 
+/// Shows the right-click menu and returns the chosen `MENU_*` id, or 0.
+/// This runs its own message loop, so call it with no app state borrowed.
+pub fn context_menu(owner: HWND, items: &[MenuItem]) -> Result<usize> {
+    unsafe {
+        let menu = build_menu(items)?;
         let mut point = POINT::default();
         GetCursorPos(&mut point)?;
         // Without this the menu does not close when clicking elsewhere.

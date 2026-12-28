@@ -38,6 +38,20 @@ impl OpenWindow {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pin {
+    pub path: String,
+    /// The program an installed app's shortcut starts, to claim its windows.
+    pub exe: Option<String>,
+}
+
+impl Pin {
+    /// Lower-case id, for a pin of an installed app.
+    fn app_id(&self) -> Option<String> {
+        self.path.to_lowercase().strip_prefix("shell:appsfolder\\").map(str::to_string)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Button {
     pub key: String,
@@ -45,6 +59,10 @@ pub struct Button {
     pub icons: Vec<String>,
     /// Front-most first. Empty for a pin that is not running.
     pub windows: Vec<isize>,
+    /// The pinned path, for a pinned button.
+    pub pin: Option<String>,
+    /// The application id of an unpinned button's window.
+    pub app_id: Option<String>,
 }
 
 /// Windows 11 turned Notepad, Paint and others into packaged apps: the program
@@ -57,14 +75,16 @@ fn stands_for(pin: &str, exe: &str) -> bool {
 
 /// Pins first, in settings order, then other running apps. `previous` is the
 /// last order of keys, so buttons do not jump around as focus changes.
-pub fn arrange(pins: &[String], open: &[OpenWindow], previous: &[String]) -> Vec<Button> {
+pub fn arrange(pins: &[Pin], open: &[OpenWindow], previous: &[String]) -> Vec<Button> {
     let mut buttons: Vec<Button> = pins
         .iter()
         .map(|pin| Button {
-            key: pin.to_lowercase(),
-            launch: pin.clone(),
-            icons: vec![pin.clone()],
+            key: pin.path.to_lowercase(),
+            launch: pin.path.clone(),
+            icons: vec![pin.path.clone()],
             windows: Vec::new(),
+            pin: Some(pin.path.clone()),
+            app_id: None,
         })
         .collect();
     let pinned = buttons.len();
@@ -72,9 +92,19 @@ pub fn arrange(pins: &[String], open: &[OpenWindow], previous: &[String]) -> Vec
     for window in open {
         let exe = window.exe.to_lowercase();
         let key = window.key();
-        let existing = buttons
+        let runs = |pin: &Pin| pin.exe.as_ref().is_some_and(|p| p.to_lowercase() == exe);
+        // By identity first, so that a pinned web app keeps its windows from a
+        // pinned browser.
+        let existing = pins
             .iter()
-            .position(|b| b.key == key || (!exe.is_empty() && b.key == exe))
+            .position(|pin| pin.app_id().is_some_and(|id| id == key))
+            .or_else(|| buttons.iter().position(|b| b.key == key))
+            .or_else(|| {
+                let by_program = || {
+                    buttons.iter().position(|b| b.key == exe).or_else(|| pins.iter().position(runs))
+                };
+                (!exe.is_empty()).then(by_program).flatten()
+            })
             .or_else(|| buttons[..pinned].iter().position(|b| stands_for(&b.key, &exe)));
         match existing {
             Some(index) => buttons[index].windows.push(window.id),
@@ -83,6 +113,8 @@ pub fn arrange(pins: &[String], open: &[OpenWindow], previous: &[String]) -> Vec
                 launch: window.launch(),
                 icons: window.icons(),
                 windows: vec![window.id],
+                pin: None,
+                app_id: window.app_id.clone(),
             }),
         }
     }
@@ -122,9 +154,31 @@ mod tests {
         OpenWindow { id, exe: exe.to_string(), app_id: None }
     }
 
+    fn pin(path: &str) -> Pin {
+        Pin { path: path.to_string(), exe: None }
+    }
+
+    #[test]
+    fn a_pinned_app_claims_its_windows_by_id_or_program() {
+        let pins = [
+            Pin { exe: Some("C:\\Chrome\\chrome.exe".to_string()), ..pin("shell:AppsFolder\\Chrome") },
+            pin("shell:AppsFolder\\Mail_1!App"),
+        ];
+        let open = [
+            window(1, "c:\\chrome\\CHROME.EXE"),
+            OpenWindow { app_id: Some("mail_1!app".to_string()), ..window(2, "C:\\host.exe") },
+            window(3, "C:\\other\\chrome.exe"),
+        ];
+        let buttons = arrange(&pins, &open, &[]);
+        let windows: Vec<_> = buttons.iter().map(|b| b.windows.clone()).collect();
+        assert_eq!(windows, vec![vec![1], vec![2], vec![3]]);
+        assert_eq!(buttons[0].pin.as_deref(), Some("shell:AppsFolder\\Chrome"));
+        assert_eq!(buttons[2].pin, None);
+    }
+
     #[test]
     fn pins_absorb_their_windows_and_order_is_stable() {
-        let pins = vec!["C:\\Windows\\explorer.exe".to_string()];
+        let pins = vec![pin("C:\\Windows\\explorer.exe")];
         let open = [window(1, "C:\\b.exe"), window(2, "c:\\windows\\EXPLORER.EXE"), window(3, "C:\\a.exe")];
         let previous = vec!["c:\\a.exe".to_string(), "c:\\b.exe".to_string()];
         let buttons = arrange(&pins, &open, &previous);
@@ -134,7 +188,7 @@ mod tests {
 
     #[test]
     fn a_system_pin_claims_its_packaged_app_and_nothing_else() {
-        let pins = vec!["C:\\Windows\\System32\\notepad.exe".to_string()];
+        let pins = vec![pin("C:\\Windows\\System32\\notepad.exe")];
         let packaged = OpenWindow {
             app_id: Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".to_string()),
             ..window(1, "C:\\Program Files\\WindowsApps\\Notepad_11\\Notepad\\Notepad.exe")

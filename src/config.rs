@@ -17,8 +17,10 @@ clock_24h = false
 # true replaces the Windows taskbar (and the dock) with Vitrine's.
 # Tray icons are not available while it is on.
 taskbar = false
+# Start menu groups are lines of the form 'group = Name | app'. The Start menu
+# writes them: right-click an app there.
 
-# One line per dock item: a program, shortcut, folder or file.
+# One line per pinned item: a program, shortcut, folder or file.
 pin = %WINDIR%\\explorer.exe
 pin = %ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe
 pin = %WINDIR%\\System32\\notepad.exe
@@ -43,6 +45,8 @@ pub struct Config {
     pub taskbar: bool,
     /// Paths as written; expand with [`expand_env`] before use.
     pub pins: Vec<String>,
+    /// Start menu groups, one `(name, path as written)` per member.
+    pub groups: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -55,8 +59,33 @@ impl Default for Config {
             clock_24h: false,
             taskbar: false,
             pins: Vec::new(),
+            groups: Vec::new(),
         }
     }
+}
+
+/// A path value without the quotes Explorer's "Copy as path" adds.
+fn unquoted(value: &str) -> &str {
+    value.trim().trim_matches('"')
+}
+
+/// The name and member of a `group` value. `|` cannot occur in a file path.
+pub fn split_group(value: &str) -> Option<(&str, &str)> {
+    let (name, path) = value.split_once('|')?;
+    let (name, path) = (name.trim(), unquoted(path));
+    (!name.is_empty() && !path.is_empty()).then_some((name, path))
+}
+
+/// Members gathered by group, groups in the order they first appear.
+pub fn gather(members: &[(String, String)]) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, path) in members {
+        match groups.iter_mut().find(|(known, _)| known == name) {
+            Some((_, paths)) => paths.push(path.clone()),
+            None => groups.push((name.clone(), vec![path.clone()])),
+        }
+    }
+    groups
 }
 
 /// Unknown keys and unreadable values are ignored and keep their defaults.
@@ -84,7 +113,12 @@ pub fn parse(text: &str) -> Config {
             "magnification" => set_number(&mut config.magnification, value, 0.0, 1.0),
             "clock_24h" => config.clock_24h = value == "true",
             "taskbar" => config.taskbar = value == "true",
-            "pin" if !value.is_empty() => config.pins.push(value.trim_matches('"').to_string()),
+            "pin" if !value.is_empty() => config.pins.push(unquoted(value).to_string()),
+            "group" => {
+                if let Some((name, path)) = split_group(value) {
+                    config.groups.push((name.to_string(), path.to_string()));
+                }
+            }
             _ => {}
         }
     }
@@ -112,6 +146,35 @@ pub fn set_value(text: &str, key: &str, value: &str) -> String {
         lines.push(&setting);
     }
     lines.join("\n") + "\n"
+}
+
+/// Whether `line` sets `key`. A commented-out line does not.
+fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let (found, value) = line.trim_start_matches('\u{feff}').split_once('=')?;
+    (found.trim() == key).then(|| value.trim())
+}
+
+/// Returns `text` with another `key = value` line, after the last one for the
+/// same key, or at the end. For keys that repeat.
+pub fn add_line(text: &str, key: &str, value: &str) -> String {
+    let setting = format!("{key} = {value}");
+    let mut lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    let after = lines.iter().rposition(|line| value_of(line, key).is_some());
+    lines.insert(after.map_or(lines.len(), |at| at + 1), &setting);
+    lines.join("\n") + "\n"
+}
+
+/// Returns `text` with each value of a repeating `key` passed through `edit`,
+/// which keeps, changes or (with `None`) removes its line.
+pub fn edit_lines(text: &str, key: &str, edit: impl Fn(&str) -> Option<String>) -> String {
+    let lines = text.trim_start_matches('\u{feff}').lines().filter_map(|line| {
+        let Some(value) = value_of(line, key).map(unquoted) else {
+            return Some(line.to_string());
+        };
+        let new = edit(value)?;
+        Some(if new == value { line.to_string() } else { format!("{key} = {new}") })
+    });
+    lines.map(|line| line + "\n").collect()
 }
 
 fn set_number(slot: &mut f32, value: &str, min: f32, max: f32) {
@@ -169,6 +232,33 @@ mod tests {
         assert_eq!(set_value(text, "taskbar", "true"), "# taskbar = note\ntaskbar = true\npin = a\n");
         assert_eq!(set_value("pin = a", "taskbar", "true"), "pin = a\ntaskbar = true\n");
         assert!(parse(&set_value(DEFAULT_TEXT, "taskbar", "true")).taskbar);
+    }
+
+    #[test]
+    fn lines_are_added_beside_their_kind_and_edited_in_place() {
+        let text = "# pin = note\npin = \"a\"\npin = b\n\ntheme = dark\n";
+        assert_eq!(
+            add_line(text, "pin", "c"),
+            "# pin = note\npin = \"a\"\npin = b\npin = c\n\ntheme = dark\n"
+        );
+        assert_eq!(add_line("theme = dark", "pin", "c"), "theme = dark\npin = c\n");
+        let kept = edit_lines(text, "pin", |path| (path != "b").then(|| path.to_string()));
+        assert_eq!(kept, "# pin = note\npin = \"a\"\n\ntheme = dark\n");
+        let renamed = edit_lines(text, "pin", |path| Some(path.to_uppercase()));
+        assert_eq!(renamed, "# pin = note\npin = A\npin = B\n\ntheme = dark\n");
+    }
+
+    #[test]
+    fn groups_gather_their_members() {
+        let text = "group = Games | a\ngroup = Dev tools | b\ngroup =  Games|\"c\"\ngroup = nothing\ngroup = | d";
+        let groups = gather(&parse(text).groups);
+        assert_eq!(
+            groups,
+            [
+                ("Games".to_string(), vec!["a".to_string(), "c".to_string()]),
+                ("Dev tools".to_string(), vec!["b".to_string()]),
+            ]
+        );
     }
 
     #[test]
