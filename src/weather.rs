@@ -312,6 +312,22 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_unit_needs_no_locale() {
+        assert!(fahrenheit(Units::Fahrenheit));
+        assert!(!fahrenheit(Units::Celsius));
+    }
+
+    #[test]
+    fn codes_have_words_and_a_picture() {
+        for code in [0, 1, 2, 3, 45, 51, 61, 71, 80, 85, 95] {
+            assert!(!describe(code).is_empty(), "{code}");
+            assert!(!symbol(code, true).is_empty() && !symbol(code, false).is_empty(), "{code}");
+        }
+        assert_ne!(symbol(0, true), symbol(0, false));
+        assert_eq!((describe(42), symbol(42, true)), ("", ""));
+    }
+
+    #[test]
     fn dates_name_their_day() {
         assert_eq!(weekday("2026-12-28"), "Mon");
         assert_eq!(weekday("2024-02-29"), "Thu");

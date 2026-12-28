@@ -448,3 +448,140 @@ fn battery() -> Option<u8> {
         && power.BatteryFlag & 128 == 0;
     known.then_some(power.BatteryLifePercent)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::media::NowPlaying;
+    use crate::testing;
+
+    /// An island at 96 DPI with room to paint, and the folder it keeps to.
+    fn island() -> (testing::Folder, Island, Theme) {
+        let folder = testing::Folder::new();
+        let renderer = testing::renderer();
+        let mut island = Island::new(renderer, folder.path().to_path_buf()).unwrap();
+        island.scale = 1.0;
+        island.glass.place(0, 0, 356, 490).unwrap();
+        let config = Config::default();
+        island.tools.configure(&config);
+        island.player.want_media = config.media;
+        (folder, island, crate::theme::current(&config))
+    }
+
+    fn song() -> Snapshot {
+        let playing = NowPlaying {
+            app: "player".into(),
+            title: "song".into(),
+            artist: "someone".into(),
+            playing: true,
+            can_previous: true,
+            can_next: true,
+            art: Some(std::sync::Arc::new(testing::bmp(8, 8))),
+        };
+        Snapshot { playing: Some(playing), ..Default::default() }
+    }
+
+    fn settle(island: &mut Island, theme: &Theme) {
+        for _ in 0..500 {
+            if island.last_tick.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            island.timer(ANIMATION_TIMER, testing::renderer(), theme).unwrap();
+        }
+        panic!("the island never came to rest");
+    }
+
+    #[test]
+    fn the_pill_grows_into_the_card_and_the_card_into_a_tab() {
+        let (_folder, mut island, _) = island();
+        let size = |island: &Island| {
+            let (panel, _) = island.panel();
+            (panel.x, panel.w, panel.h)
+        };
+        assert_eq!(size(&island), (94.0, COLLAPSED.0, COLLAPSED.1));
+        island.card.value = 1.0;
+        assert_eq!(size(&island), (8.0, EXPANDED.0, island.card_height()));
+        island.tab.value = 1.0;
+        assert_eq!(size(&island), (8.0, tools::OPEN.0, tools::OPEN.1));
+    }
+
+    #[test]
+    fn the_card_makes_room_for_what_it_holds() {
+        let (_folder, mut island, _) = island();
+        let tabs = island.card_height();
+        island.player.latest = song();
+        assert_eq!(island.card_height(), tabs + PLAYER_ROW);
+        island.player.want_media = false;
+        island.tools.configure(&Config { island_tabs: false, ..Config::default() });
+        assert_eq!(island.card_height(), tabs - tools::TAB_ROW);
+    }
+
+    #[test]
+    fn pointing_at_the_pill_opens_the_card_and_leaving_shuts_it() {
+        let (_folder, mut island, theme) = island();
+        let renderer = testing::renderer();
+        island.pointer_moved(178.0, 10.0, renderer, &theme).unwrap();
+        assert_eq!(island.card.target, 1.0);
+        settle(&mut island, &theme);
+        assert_eq!(island.card.value, 1.0);
+        island.pointer_left(renderer, &theme).unwrap();
+        assert_eq!(island.card.target, 0.0);
+        settle(&mut island, &theme);
+        assert!(!island.open());
+    }
+
+    #[test]
+    fn the_player_is_there_only_on_the_card() {
+        let (_folder, mut island, theme) = island();
+        let renderer = testing::renderer();
+        island.take(song(), renderer, &theme).unwrap();
+        let area = island.player_area();
+        let (x, y) = (area.x + 4.0, area.y + 4.0);
+        assert_eq!(island.player_at(x, y), None);
+        island.pointer_moved(178.0, 10.0, renderer, &theme).unwrap();
+        assert_eq!(island.player_at(x, y), Some(widgets::Button::Open));
+        settle(&mut island, &theme);
+    }
+
+    #[test]
+    fn a_tab_opened_from_the_card_is_painted_and_typed_in() {
+        let (folder, mut island, theme) = island();
+        let renderer = testing::renderer();
+        island.tools.point(true);
+        island.follow(&theme).unwrap();
+        settle(&mut island, &theme);
+
+        // The second tab of the four along the bottom of the card: to-dos.
+        let (card, _) = island.panel();
+        let wide = (card.w - 24.0) / 4.0;
+        let (x, y) = (card.x + 12.0 + wide * 1.5, card.h - tools::TAB_ROW / 2.0);
+        // Not `release`, which would take the keyboard from whoever has it.
+        island.tools.release(x, y);
+        island.follow(&theme).unwrap();
+        settle(&mut island, &theme);
+        assert!(island.open());
+
+        for unit in "milk\r".encode_utf16() {
+            assert_eq!(island.character(unit, renderer, &theme).unwrap(), None);
+        }
+        let kept = std::fs::read_to_string(folder.path().join("todos.txt")).unwrap();
+        assert_eq!(kept, "[ ] milk\n");
+        island.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE, renderer, &theme)
+            .unwrap();
+        assert!(!island.open());
+        island.flush();
+    }
+
+    #[test]
+    fn the_time_is_written_as_the_settings_say() {
+        let (_folder, mut island, _) = island();
+        island.clock_24h = true;
+        assert_eq!(island.lines().time.len(), 5);
+        island.clock_24h = false;
+        assert!(island.lines().time.ends_with('M'));
+        assert_eq!(island.lines().countdown, None);
+    }
+}

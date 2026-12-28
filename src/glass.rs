@@ -282,3 +282,43 @@ pub fn draw_rim(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use windows::core::w;
+
+    use super::*;
+    use crate::testing;
+
+    #[test]
+    fn bounds_become_the_edges_direct2d_wants() {
+        let edges = Bounds { x: 1.0, y: 2.0, w: 30.0, h: 40.0 }.rect();
+        assert_eq!((edges.left, edges.top, edges.right, edges.bottom), (1.0, 2.0, 31.0, 42.0));
+    }
+
+    #[test]
+    fn a_rim_is_drawn_on_any_target() {
+        let wic = testing::wic();
+        let canvas = testing::canvas(&wic, 40, 40);
+        let bounds = Bounds { x: 0.0, y: 0.0, w: 40.0, h: 40.0 };
+        draw_rim(&canvas, bounds, 8.0, D2D1_COLOR_F::default(), 1.0).unwrap();
+        unsafe { canvas.EndDraw(None, None) }.unwrap();
+    }
+
+    #[test]
+    fn a_panel_is_placed_shaped_and_painted() {
+        let renderer = testing::renderer();
+        let mut glass = Glass::new(renderer, w!("Vitrine test")).unwrap();
+        glass.place(0, 0, 200, 100).unwrap();
+        assert_eq!(glass.size, (200, 100));
+
+        let shape = Bounds { x: 10.0, y: 10.0, w: 100.0, h: 50.0 };
+        glass.set_panel(shape, 12.0).unwrap();
+        glass.set_input_region(shape, 12.0);
+        assert_eq!(glass.region, [9, 9, 112, 62, 24]);
+
+        // A failed paint must not leave the surface locked for the next.
+        assert!(glass.draw(|_| Err(windows::core::Error::empty())).is_err());
+        glass.draw(|target| draw_rim(target, shape, 12.0, D2D1_COLOR_F::default(), 1.0)).unwrap();
+    }
+}

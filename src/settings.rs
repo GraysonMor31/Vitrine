@@ -1296,3 +1296,320 @@ impl Paint<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+
+    /// The window's contents at 96 DPI, tall enough that nothing scrolls.
+    fn window() -> Settings {
+        let mut settings = Settings::new(testing::renderer()).unwrap();
+        (settings.scale, settings.size) = (1.0, (WIDTH, 2000.0));
+        settings
+    }
+
+    fn theme() -> Theme {
+        theme::current(&Config::default())
+    }
+
+    fn middle(area: Bounds) -> (f32, f32) {
+        (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    }
+
+    /// Where the first control that `wanted` picks is.
+    fn spot(settings: &Settings, config: &Config, wanted: impl Fn(&Control) -> bool) -> (f32, f32) {
+        let control = settings.controls(config).into_iter().find(|c| wanted(c));
+        middle(control.expect("a control like that").area)
+    }
+
+    fn click(
+        settings: &mut Settings,
+        config: &Config,
+        wanted: impl Fn(&Control) -> bool,
+    ) -> Request {
+        let (x, y) = spot(settings, config, wanted);
+        settings.pointer_up(x, y, config, &theme())
+    }
+
+    fn button(name: &'static str) -> impl Fn(&Control) -> bool {
+        move |c| matches!(&c.widget, Widget::Button(label) if label == name)
+    }
+
+    fn choice(name: &'static str) -> impl Fn(&Control) -> bool {
+        move |c| matches!(&c.widget, Widget::Choice { label, .. } if label == name)
+    }
+
+    fn toggle(name: &'static str) -> impl Fn(&Control) -> bool {
+        move |c| matches!(&c.widget, Widget::Toggle { label, .. } if *label == name)
+    }
+
+    fn tab(name: &'static str) -> impl Fn(&Control) -> bool {
+        move |c| matches!(&c.widget, Widget::Tab { label, .. } if *label == name)
+    }
+
+    fn saved(request: Request) -> Vec<Setting> {
+        match request {
+            Request::Save(changes) => changes,
+            _ => panic!("nothing was saved"),
+        }
+    }
+
+    #[test]
+    fn the_sidebar_moves_between_pages() {
+        let (mut settings, config) = (window(), Config::default());
+        let request = click(&mut settings, &config, tab("Taskbar and dock"));
+        assert!(matches!(request, Request::Redraw) && settings.page == Page::Taskbar);
+        let request = click(&mut settings, &config, tab("Wallpaper"));
+        assert!(matches!(request, Request::LoadWallpaper));
+        assert!(matches!(click(&mut settings, &config, button("\u{2715}")), Request::Close));
+        let open = click(&mut settings, &config, button("Open settings file"));
+        assert!(matches!(open, Request::OpenFile));
+        assert!(matches!(click(&mut settings, &config, button("Reload")), Request::Reload));
+        assert!(matches!(settings.key(VK_ESCAPE), Request::Close));
+        assert!(matches!(settings.key(VIRTUAL_KEY(0x41)), Request::Stay));
+        assert!(matches!(settings.pointer_up(1.0, 1.0, &config, &theme()), Request::Stay));
+    }
+
+    #[test]
+    fn switches_and_choices_save_the_other_value() {
+        let (mut settings, config) = (window(), Config::default());
+        settings.page = Page::Taskbar;
+        for (name, expected) in [
+            ("Use Vitrine taskbar", Setting::Taskbar(true)),
+            ("24-hour clock", Setting::Clock24h(true)),
+            ("CPU, GPU, memory and network", Setting::Stats(false)),
+            ("Player for what is playing", Setting::Media(false)),
+            ("Weather, to-dos, notes and focus timer", Setting::IslandTabs(false)),
+        ] {
+            assert_eq!(saved(click(&mut settings, &config, toggle(name))), [expected]);
+        }
+        let left = click(&mut settings, &config, choice("Apps on the left"));
+        assert_eq!(saved(left), [Setting::TaskbarAlign(Align::Left)]);
+    }
+
+    #[test]
+    fn choosing_a_theme_clears_the_glass_colour() {
+        let (mut settings, config) = (window(), Config::default());
+        let dark = click(&mut settings, &config, choice("Dark"));
+        let expected = [Setting::Theme(ThemeChoice::Dark), Setting::GlassColor(None)];
+        assert_eq!(saved(dark), expected);
+        let swatch = |c: &Control| {
+            matches!(c.act, Some(Act::Set(Setting::Accent(Some(color)))) if color == ACCENTS[0])
+        };
+        let accent = click(&mut settings, &config, swatch);
+        assert_eq!(saved(accent), [Setting::Accent(Some(ACCENTS[0]))]);
+    }
+
+    #[test]
+    fn a_colour_of_your_own_is_mixed_with_three_sliders() {
+        let (mut settings, config) = (window(), Config::default());
+        let own = |c: &Control| matches!(c.act, Some(Act::Custom(Part::Accent)));
+        let tracks = |settings: &Settings| {
+            let controls = settings.controls(&config);
+            controls.iter().filter(|c| matches!(c.widget, Widget::ColorTrack { .. })).count()
+        };
+        assert_eq!(tracks(&settings), 0);
+        assert!(matches!(click(&mut settings, &config, own), Request::Redraw));
+        assert_eq!(tracks(&settings), 3);
+
+        // Full saturation and brightness, at the start of the hues: red.
+        settings.hsv = (0.0, 1.0, 1.0);
+        let hue = |c: &Control| matches!(c.act, Some(Act::Slide(Slider::Hue(Part::Accent))));
+        let area = settings.controls(&config).into_iter().find(hue).unwrap().area;
+        let preview = settings.pointer_down(area.x, middle(area).1, &config);
+        let red = Setting::Accent(Some(Rgb(255, 0, 0)));
+        assert!(matches!(preview, Request::Preview(change) if change == red));
+        let release = settings.pointer_up(area.x, middle(area).1, &config, &theme());
+        assert_eq!(saved(release), [red]);
+
+        click(&mut settings, &config, own);
+        assert_eq!(tracks(&settings), 0);
+    }
+
+    #[test]
+    fn a_slider_reads_the_value_under_the_pointer() {
+        let mut settings = window();
+        let track = Bounds { x: 100.0, y: 0.0, w: 200.0, h: 6.0 };
+        let mut at = |slider, x| {
+            settings.drag = Some((slider, track, 0.0));
+            settings.slide(x)
+        };
+        assert_eq!(at(Slider::Tint, 150.0), Some(Setting::Tint(0.25)));
+        assert_eq!(at(Slider::Tint, -50.0), Some(Setting::Tint(0.0)));
+        assert_eq!(at(Slider::Tint, 999.0), Some(Setting::Tint(1.0)));
+        assert_eq!(at(Slider::IconSize, 200.0), Some(Setting::IconSize(60.0)));
+        assert_eq!(at(Slider::TaskbarSize, 200.0), Some(Setting::TaskbarSize(54.0)));
+        assert_eq!(at(Slider::Magnification, 300.0), Some(Setting::Magnification(1.0)));
+        for part in [Part::Glass, Part::Accent] {
+            for slider in [Slider::Saturation(part), Slider::Brightness(part)] {
+                assert!(at(slider, 200.0).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_previews_and_saves_where_it_ends() {
+        let (mut settings, config) = (window(), Config::default());
+        let tint = |c: &Control| matches!(c.act, Some(Act::Slide(Slider::Tint)));
+        let (x, y) = spot(&settings, &config, tint);
+        assert!(matches!(settings.pointer_down(x, y, &config), Request::Preview(_)));
+        let moved = settings.pointer_moved(9999.0, y, &config);
+        assert!(matches!(moved, Request::Preview(Setting::Tint(t)) if t == 1.0));
+        assert_eq!(saved(settings.drag_lost()), [Setting::Tint(1.0)]);
+        assert!(matches!(settings.drag_lost(), Request::Stay));
+        // Pressing on nothing that slides starts nothing.
+        assert!(matches!(settings.pointer_down(1.0, 1.0, &config), Request::Stay));
+        assert!(settings.drag.is_none());
+    }
+
+    #[test]
+    fn pins_move_and_are_removed_from_their_rows() {
+        let (mut settings, config) = (window(), Config::default());
+        settings.page = Page::Pins;
+        settings.pins = ["a", "b"]
+            .map(|name| PinRow { name: name.into(), path: name.into(), missing: false })
+            .into();
+        let controls = settings.controls(&config);
+        let arrows = |arrow: &str| {
+            controls
+                .iter()
+                .filter(|c| matches!(&c.widget, Widget::Button(label) if label == arrow))
+                .map(|c| c.act.is_some())
+                .collect::<Vec<bool>>()
+        };
+        // The first cannot go up, nor the last down.
+        assert_eq!(arrows("\u{2191}"), [false, true]);
+        assert_eq!(arrows("\u{2193}"), [true, false]);
+
+        let down = click(&mut settings, &config, button("\u{2193}"));
+        assert!(matches!(down, Request::MovePin(0, 1)));
+        let up = |c: &Control| matches!(c.act, Some(Act::PinUp(1)));
+        assert!(matches!(click(&mut settings, &config, up), Request::MovePin(1, 0)));
+        let remove = |c: &Control| matches!(c.act, Some(Act::PinRemove(1)));
+        assert!(matches!(click(&mut settings, &config, remove), Request::RemovePin(1)));
+        let add = click(&mut settings, &config, button("Add app or file"));
+        assert!(matches!(add, Request::AddPin));
+        let folder = click(&mut settings, &config, button("Add folder"));
+        assert!(matches!(folder, Request::AddFolderPin));
+    }
+
+    #[test]
+    fn pins_that_are_gone_are_marked() {
+        let folder = testing::Folder::new();
+        let there = folder.file("tool.txt", "");
+        let mut settings = window();
+        let pins = vec![there.clone(), "C:\\no\\such\\tool.exe".into()];
+        settings.set_pins(&Config { pins, ..Config::default() });
+        let found: Vec<bool> = settings.pins.iter().map(|pin| pin.missing).collect();
+        assert_eq!(found, [false, true]);
+        assert_eq!(settings.pins[0].path, there);
+    }
+
+    #[test]
+    fn a_picture_is_set_on_the_chosen_display() {
+        let (mut settings, config) = (window(), Config::default());
+        settings.page = Page::Wallpaper;
+        let state = wallpaper::State {
+            monitors: vec!["left".into(), "right".into()],
+            current: vec!["A.jpg".into(), "b.jpg".into()],
+            fit: Fit::Fill,
+            slideshow: None,
+        };
+        settings.set_wallpaper("pictures".into(), vec!["a.jpg".into()], state.clone());
+        assert_eq!(settings.folder(), "pictures");
+        assert_eq!(settings.chosen_monitor(), None);
+
+        let second = |c: &Control| matches!(c.act, Some(Act::Monitor(Some(1))));
+        assert!(matches!(click(&mut settings, &config, second), Request::Redraw));
+        assert_eq!(settings.chosen_monitor().as_deref(), Some("right"));
+
+        let picture = |c: &Control| matches!(c.act, Some(Act::Picture(0)));
+        assert!(matches!(
+            click(&mut settings, &config, picture),
+            Request::SetWallpaper { monitor: Some(m), path } if m == "right" && path == "a.jpg"
+        ));
+        let fit = click(&mut settings, &config, choice("Span"));
+        assert!(matches!(fit, Request::SetFit(Fit::Span)));
+        let every = click(&mut settings, &config, choice("10 min"));
+        assert!(matches!(every, Request::Slideshow(Some(ms)) if ms == 10 * MINUTE));
+        let folder = click(&mut settings, &config, button("Choose folder"));
+        assert!(matches!(folder, Request::ChooseFolder));
+        let other = click(&mut settings, &config, button("Use another picture"));
+        assert!(matches!(other, Request::AnotherPicture));
+
+        // The display chosen for has been unplugged.
+        let one = wallpaper::State { monitors: vec!["left".into()], ..state };
+        settings.set_wallpaper("pictures".into(), Vec::new(), one);
+        assert_eq!(settings.chosen_monitor(), None);
+    }
+
+    #[test]
+    fn pointing_redraws_only_when_the_control_changes() {
+        let (mut settings, config) = (window(), Config::default());
+        let (x, y) = spot(&settings, &config, choice("Dark"));
+        assert!(matches!(settings.pointer_moved(x, y, &config), Request::Redraw));
+        assert!(matches!(settings.pointer_moved(x + 1.0, y, &config), Request::Stay));
+        assert!(matches!(settings.pointer_left(), Request::Redraw));
+        assert!(matches!(settings.pointer_left(), Request::Stay));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_long_page_and_stops() {
+        let (mut settings, config) = (window(), Config::default());
+        settings.page = Page::Taskbar;
+        // Nothing to scroll in a window that holds it all.
+        assert!(matches!(settings.wheel(-1.0, &config), Request::Stay));
+        settings.size.1 = 300.0;
+        assert!(matches!(settings.wheel(-1.0, &config), Request::Redraw));
+        assert_eq!(settings.scroll, 80.0);
+        settings.wheel(-100.0, &config);
+        assert_eq!(settings.scroll, settings.max_scroll(&settings.controls(&config)));
+        settings.wheel(100.0, &config);
+        assert_eq!(settings.scroll, 0.0);
+    }
+
+    #[test]
+    fn controls_wrap_onto_the_next_line() {
+        let mut column = Column { controls: Vec::new(), x: 10.0, y: 0.0, width: 100.0 };
+        let button = || (Widget::Button(String::new()), None);
+        column.line(40.0, 20.0, 5.0, vec![button(), button(), button()]);
+        let places: Vec<(f32, f32)> =
+            column.controls.iter().map(|c| (c.area.x, c.area.y)).collect();
+        assert_eq!(places, [(10.0, 0.0), (55.0, 0.0), (10.0, 25.0)]);
+        assert_eq!(column.y, 25.0 + 20.0 + 14.0);
+    }
+
+    #[test]
+    fn small_helpers() {
+        let area = Bounds { x: 0.0, y: 0.0, w: 100.0, h: 40.0 };
+        assert_eq!(groove(area, true, 1.0), Bounds { y: 14.0, h: 12.0, ..area });
+        assert_eq!(groove(area, false, 1.0), Bounds { y: 28.0, h: 6.0, ..area });
+        assert!(inside(area, 0.0, 0.0) && !inside(area, 100.0, 0.0));
+        assert!(same("C:\\A.jpg", "c:\\a.JPG") && !same("a", "b"));
+        assert_eq!(rgb(theme::color(Rgb(1, 128, 255))), Rgb(1, 128, 255));
+        assert!(hit_test(HWND::default(), LPARAM(0)).is_none());
+    }
+
+    #[test]
+    fn every_page_paints() {
+        let folder = testing::Folder::new();
+        let renderer = testing::renderer();
+        let mut settings = window();
+        settings.size.1 = HEIGHT;
+        settings.glass.place_normal(0, 0, WIDTH as i32, HEIGHT as i32).unwrap();
+        // Painted, but never shown.
+        settings.open = true;
+        let config = Config::default();
+        settings.pins = vec![PinRow { name: "gone".into(), path: "gone".into(), missing: true }];
+        let picture = folder.file("a.bmp", testing::bmp(16, 9));
+        let state = wallpaper::State { current: vec![picture.clone()], ..Default::default() };
+        settings.set_wallpaper(folder.path().to_string_lossy().into(), vec![picture], state);
+        settings.picker = Some(Part::Accent);
+        settings.hover = Some(0);
+        for (page, _) in PAGES {
+            settings.page = page;
+            settings.render(&config, &theme(), renderer).unwrap();
+        }
+    }
+}

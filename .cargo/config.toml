@@ -1,0 +1,5 @@
+# The release must run on a Windows that has never had Visual Studio's C runtime
+# installed, so it is linked into the exe. Microsoft ships no debug files for
+# those libraries, which the linker would otherwise warn about (4099).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/IGNORE:4099"]
