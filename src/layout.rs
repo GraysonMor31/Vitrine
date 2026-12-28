@@ -304,9 +304,88 @@ pub fn arrange(
     (slots, width)
 }
 
+/// The rows of a right-click menu, in its own window's pixels.
+pub struct MenuLayout {
+    pub width: f32,
+    pub height: f32,
+    pub rows: Vec<Bounds>,
+}
+
+impl MenuLayout {
+    /// `separators` says which rows are dividing lines; `label` is the width
+    /// of the longest words.
+    pub fn new(separators: &[bool], label: f32, scale: f32) -> Self {
+        let pad = 6.0 * scale;
+        // Room for the tick before the words and the arrow after them.
+        let width = (label + 76.0 * scale).max(208.0 * scale).ceil();
+        let mut y = pad;
+        let rows = separators
+            .iter()
+            .map(|&separator| {
+                let h = if separator { 9.0 } else { 32.0 } * scale;
+                let row = Bounds { x: pad, y, w: width - pad * 2.0, h };
+                y += h;
+                row
+            })
+            .collect();
+        Self { width, height: (y + pad).ceil(), rows }
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| x >= row.x && x < row.x + row.w && y >= row.y && y < row.y + row.h)
+    }
+}
+
+/// Where a menu of `size` asked for at `at` goes: below and to the right,
+/// turned the other way where it would leave `area`.
+pub fn place_menu(at: (f32, f32), size: (f32, f32), area: Bounds) -> (f32, f32) {
+    let along = |at: f32, length: f32, start: f32, room: f32| {
+        let wanted = if at + length <= start + room { at } else { at - length };
+        wanted.min(start + room - length).max(start)
+    };
+    (along(at.0, size.0, area.x, area.w), along(at.1, size.1, area.y, area.h))
+}
+
+/// Where a submenu goes: level with its row, to the right of `parent`, or to
+/// the left where there is no room. `row_top` is on the same scale as `area`.
+pub fn place_submenu(parent: Bounds, row_top: f32, size: (f32, f32), area: Bounds) -> (f32, f32) {
+    let right = parent.x + parent.w - 4.0;
+    let x = if right + size.0 <= area.x + area.w { right } else { parent.x - size.0 + 4.0 };
+    let y = row_top.min(area.y + area.h - size.1).max(area.y);
+    (x.max(area.x), y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_rows_stack_and_hit() {
+        let menu = MenuLayout::new(&[false, true, false], 300.0, 1.0);
+        assert_eq!(menu.width, 376.0);
+        assert_eq!(menu.height, 6.0 + 32.0 + 9.0 + 32.0 + 6.0);
+        assert_eq!(menu.hit(20.0, 10.0), Some(0));
+        assert_eq!(menu.hit(20.0, 50.0), Some(2));
+        assert_eq!(menu.hit(2.0, 10.0), None);
+        assert_eq!(MenuLayout::new(&[false], 0.0, 2.0).width, 416.0);
+    }
+
+    #[test]
+    fn menus_stay_on_screen() {
+        let area = Bounds { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 };
+        assert_eq!(place_menu((100.0, 100.0), (200.0, 300.0), area), (100.0, 100.0));
+        // Near the bottom right it opens up and to the left.
+        assert_eq!(place_menu((950.0, 790.0), (200.0, 300.0), area), (750.0, 490.0));
+        // Asked for below the work area, as over a taskbar, it sits on its edge.
+        assert_eq!(place_menu((100.0, 900.0), (200.0, 300.0), area), (100.0, 500.0));
+
+        let parent = Bounds { x: 700.0, y: 400.0, w: 200.0, h: 100.0 };
+        assert_eq!(place_submenu(parent, 420.0, (200.0, 100.0), area), (504.0, 420.0));
+        let parent = Bounds { x: 100.0, ..parent };
+        assert_eq!(place_submenu(parent, 760.0, (200.0, 100.0), area), (296.0, 700.0));
+    }
 
     const M: DockMetrics = DockMetrics { icon: 48.0, gap: 8.0, pad: 10.0, magnify: 0.5 };
 

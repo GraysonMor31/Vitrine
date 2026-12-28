@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -13,28 +14,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, PostMessageW, PostQuitMessage,
     RegisterWindowMessageW, ShowWindow, ASFW_ANY, MB_ICONINFORMATION, MB_OK, SW_HIDE,
     SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_CAPTURECHANGED, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
 };
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Setting};
+use crate::dialog::{self, Pick};
 use crate::dock::{self, Dock};
 use crate::glass::Renderer;
 use crate::island::{Island, CLOCK_TIMER};
+use crate::menu::{self, MenuItem};
+use crate::settings::{self, Request, Settings};
 use crate::start::{self, Change, Naming, Reply, StartMenu, Subject};
 use crate::taskbar::{Taskbar, APPBAR_MESSAGE, POLL_TIMER};
 use crate::theme::{self, Theme};
-use crate::win::{self, MenuItem};
-use crate::{apps, native, search, windows_list};
+use crate::win;
+use crate::{apps, native, search, wallpaper, windows_list};
 
 struct App {
-    renderer: Renderer,
+    /// Shared so that a menu can draw while nothing is borrowed.
+    renderer: Rc<Renderer>,
     config: Config,
     theme: Theme,
     dock: Dock,
     island: Island,
     taskbar: Taskbar,
     start: StartMenu,
+    settings: Settings,
     /// Everything is hidden while something is full-screen. Two sources report
     /// it and they do not always agree, so each keeps its own answer.
     fullscreen_polled: bool,
@@ -50,6 +56,7 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Known without borrowing the app, which may be busy when focus changes.
     static START_WINDOW: Cell<isize> = const { Cell::new(0) };
+    static SETTINGS_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
 pub fn data_dir() -> PathBuf {
@@ -95,10 +102,6 @@ fn edit_settings(edit: impl FnOnce(&str) -> String) {
     if let Err(error) = saved {
         log(&format!("cannot save settings: {error}"));
     }
-}
-
-fn save_setting(key: &str, value: &str) {
-    edit_settings(|text| config::set_value(text, key, value));
 }
 
 /// A settings path as it is used, with variables filled in.
@@ -174,6 +177,47 @@ impl App {
         self.island.render(&self.renderer, &self.theme)?;
         self.taskbar.render(&self.renderer, &self.theme)?;
         self.show_panels();
+        self.settings.render(&self.config, &self.theme, &self.renderer)
+    }
+
+    /// Takes on the colours as they are now set, without moving anything.
+    fn recolor(&mut self) -> Result<()> {
+        self.theme = theme::current(&self.config);
+        for panel in [&self.dock.glass, &self.island.glass, &self.taskbar.glass] {
+            panel.set_tint(self.theme.tint)?;
+        }
+        if !self.taskbar.active {
+            self.dock.render(&self.renderer, &self.theme)?;
+        }
+        self.island.render(&self.renderer, &self.theme)?;
+        self.taskbar.render(&self.renderer, &self.theme)
+    }
+
+    /// Writes changed settings to the file and shows them.
+    fn save(&mut self, changes: &[Setting]) -> Result<()> {
+        edit_settings(|text| {
+            changes.iter().fold(text.to_string(), |text, change| {
+                let (key, value) = change.line();
+                config::set_value(&text, key, &value)
+            })
+        });
+        changes.iter().for_each(|change| change.apply(&mut self.config));
+        if changes.iter().all(only_colors) {
+            self.recolor()
+        } else if changes.iter().all(|c| matches!(c, Setting::WallpaperFolder(_))) {
+            Ok(())
+        } else {
+            self.refresh()
+        }
+    }
+
+    /// Shows a setting a slider is being dragged to, without saving it. Sizes
+    /// wait for the release, since they reload every icon.
+    fn preview(&mut self, change: &Setting) -> Result<()> {
+        change.apply(&mut self.config);
+        if only_colors(change) {
+            self.recolor()?;
+        }
         Ok(())
     }
 
@@ -190,7 +234,37 @@ impl App {
             self.dock.configure(&self.config, &self.theme)?;
             self.dock.render(&self.renderer, &self.theme)?;
         }
-        self.start.update(&self.config, &self.renderer, &self.theme)
+        self.start.update(&self.config, &self.renderer, &self.theme)?;
+        self.settings.set_pins(&self.config);
+        self.settings.render(&self.config, &self.theme, &self.renderer)
+    }
+
+    fn open_settings(&mut self) -> Result<()> {
+        self.start.close()?;
+        self.settings.open(&self.config, &self.theme, &self.renderer)
+    }
+
+    /// Typing, pointing and clicking in the settings window.
+    fn settings_input(&mut self, message: u32, wparam: usize, lparam: LPARAM) -> Result<Request> {
+        let Self { config, theme, settings, .. } = self;
+        if !settings.open {
+            return Ok(Request::Stay);
+        }
+        let (x, y) = win::pointer(lparam);
+        Ok(match message {
+            WM_KEYDOWN => settings.key(VIRTUAL_KEY(wparam as u16)),
+            WM_LBUTTONDOWN => settings.pointer_down(x, y, config),
+            WM_LBUTTONUP => settings.pointer_up(x, y, config, theme),
+            WM_MOUSEMOVE => settings.pointer_moved(x, y, config),
+            WM_MOUSELEAVE => settings.pointer_left(),
+            WM_CAPTURECHANGED => settings.drag_lost(),
+            // The high word is signed, in units of 120 to a notch.
+            WM_MOUSEWHEEL => {
+                let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+                settings.wheel(notches, config)
+            }
+            _ => Request::Stay,
+        })
     }
 
     fn show_panels(&mut self) {
@@ -323,7 +397,7 @@ pub fn start() -> Result<()> {
     // Left behind by a run whose guard never got to restore the taskbar.
     native::restore();
 
-    let renderer = Renderer::new()?;
+    let renderer = Rc::new(Renderer::new()?);
     let config = load_config();
     let theme = theme::current(&config);
     let dock = Dock::new(&renderer)?;
@@ -331,6 +405,8 @@ pub fn start() -> Result<()> {
     let taskbar = Taskbar::new(&renderer)?;
     let start = StartMenu::new(&renderer)?;
     START_WINDOW.set(start.glass.hwnd.0 as isize);
+    let settings = Settings::new(&renderer)?;
+    SETTINGS_WINDOW.set(settings.glass.hwnd.0 as isize);
     let mut app = App {
         renderer,
         config,
@@ -339,6 +415,7 @@ pub fn start() -> Result<()> {
         island,
         taskbar,
         start,
+        settings,
         fullscreen_polled: false,
         fullscreen_announced: false,
         taskbar_error: None,
@@ -352,6 +429,14 @@ pub fn stop() {
     if let Some(mut app) = APP.with(|slot| slot.borrow_mut().take()) {
         app.taskbar.disable();
     }
+}
+
+/// Changes that only repaint.
+fn only_colors(change: &Setting) -> bool {
+    matches!(
+        change,
+        Setting::Theme(_) | Setting::GlassColor(_) | Setting::Accent(_) | Setting::Tint(_)
+    )
 }
 
 /// Runs `action` on the app unless it is already busy. Win32 calls can send
@@ -369,8 +454,27 @@ fn with<T>(action: impl FnOnce(&mut App) -> Result<T>) -> Option<T> {
     })
 }
 
-/// The right-click menu. It pumps messages, so no borrow is held while it shows.
-fn menu(owner: HWND, lparam: LPARAM) {
+/// Shows a menu and returns the chosen id, or 0. It pumps messages, so nothing
+/// is borrowed while it shows.
+fn popup(owner: HWND, items: &[MenuItem]) -> usize {
+    let Some((renderer, theme)) = with(|app| Ok((Rc::clone(&app.renderer), app.theme))) else {
+        return 0;
+    };
+    menu::show(owner, items, &renderer, &theme).unwrap_or_else(|error| {
+        log(&format!("menu: {error}"));
+        0
+    })
+}
+
+fn report_taskbar(error: Option<Option<String>>) {
+    if let Some(Some(error)) = error {
+        let text = HSTRING::from(format!("The taskbar was not turned on: {error}."));
+        unsafe { MessageBoxW(None, &text, w!("Vitrine"), MB_OK | MB_ICONINFORMATION) };
+    }
+}
+
+/// The panels' right-click menu. No borrow is held while it shows.
+fn panel_menu(owner: HWND, lparam: LPARAM) {
     let (x, y) = win::pointer(lparam);
     let Some((taskbar, button)) = with(|app| {
         let on_bar = owner == app.taskbar.glass.hwnd;
@@ -385,79 +489,67 @@ fn menu(owner: HWND, lparam: LPARAM) {
     // updates, else the program.
     let mut pinnable = None;
     if let Some(button) = &button {
-        items.push(MenuItem::entry(win::MENU_NEW_WINDOW, "New window"));
+        items.push(MenuItem::entry(menu::NEW_WINDOW, "New window"));
         if !button.windows.is_empty() {
-            items.push(MenuItem::entry(win::MENU_CLOSE_WINDOWS, "Close all windows"));
+            items.push(MenuItem::entry(menu::CLOSE_WINDOWS, "Close all windows"));
         }
         if button.pin.is_some() {
-            items.push(MenuItem::entry(win::MENU_UNPIN, "Unpin from taskbar"));
+            items.push(MenuItem::entry(menu::UNPIN, "Unpin from taskbar"));
         } else {
             let entry = button.app_id.as_ref().map(|id| format!("shell:AppsFolder\\{id}"));
             pinnable = entry.into_iter().chain([button.launch.clone()]).find(|p| apps::exists(p));
             if pinnable.is_some() {
-                items.push(MenuItem::entry(win::MENU_PIN, "Pin to taskbar"));
+                items.push(MenuItem::entry(menu::PIN, "Pin to taskbar"));
             }
         }
         items.push(MenuItem::Separator);
     }
     items.extend([
-        MenuItem::checked(win::MENU_TASKBAR, "Use Vitrine taskbar", taskbar),
-        MenuItem::entry(win::MENU_SETTINGS, "Open settings file"),
-        MenuItem::entry(win::MENU_RELOAD, "Reload settings"),
+        MenuItem::checked(menu::TASKBAR, "Use Vitrine taskbar", taskbar),
+        MenuItem::entry(menu::SETTINGS, "Settings"),
         MenuItem::Separator,
-        MenuItem::entry(win::MENU_QUIT, "Quit Vitrine"),
+        MenuItem::entry(menu::QUIT, "Quit Vitrine"),
     ]);
 
-    match win::context_menu(owner, &items) {
-        Ok(win::MENU_PIN) => {
+    match popup(owner, &items) {
+        menu::PIN => {
             if let Some(path) = pinnable {
                 add_pin(&path);
                 with(|app| app.apply_lists());
             }
         }
-        Ok(win::MENU_UNPIN) => {
+        menu::UNPIN => {
             if let Some(path) = button.and_then(|button| button.pin) {
                 remove_pins(&[path]);
                 with(|app| app.apply_lists());
             }
         }
-        Ok(win::MENU_NEW_WINDOW) => {
+        menu::NEW_WINDOW => {
             if let Some(button) = button {
                 dock::open(&button.launch);
             }
         }
-        Ok(win::MENU_CLOSE_WINDOWS) => {
+        menu::CLOSE_WINDOWS => {
             if let Some(button) = button {
                 button.windows.into_iter().for_each(windows_list::close);
             }
         }
-        Ok(win::MENU_TASKBAR) => {
-            let error = with(|app| {
-                app.config.taskbar = !taskbar;
-                save_setting("taskbar", if app.config.taskbar { "true" } else { "false" });
-                app.refresh()?;
+        menu::TASKBAR => {
+            // Reported after the borrow ends: a message box pumps messages.
+            report_taskbar(with(|app| {
+                app.save(&[Setting::Taskbar(!taskbar)])?;
                 Ok(app.taskbar_error.clone())
-            });
-            // Shown after the borrow ends: a message box pumps messages.
-            if let Some(Some(error)) = error {
-                let text = HSTRING::from(format!("The taskbar was not turned on: {error}."));
-                unsafe { MessageBoxW(None, &text, w!("Vitrine"), MB_OK | MB_ICONINFORMATION) };
-            }
+            }));
         }
-        Ok(win::MENU_SETTINGS) => dock::open(&settings_path().to_string_lossy()),
-        Ok(win::MENU_RELOAD) => {
-            with(|app| {
-                app.config = load_config();
-                app.refresh()
-            });
+        menu::SETTINGS => {
+            with(|app| app.open_settings());
         }
-        Ok(win::MENU_QUIT) => unsafe { PostQuitMessage(0) },
-        Ok(_) => {}
-        Err(error) => log(&format!("menu: {error}")),
+        menu::QUIT => unsafe { PostQuitMessage(0) },
+        _ => {}
     }
 }
 
-/// The Start menu's right-click menu, for an app or a group. Like [`menu`], no
+/// The Start menu's right-click menu, for an app or a group. Like [`panel_menu`], no
 /// borrow is held while it shows.
 fn start_menu(owner: HWND, lparam: LPARAM) {
     let (x, y) = win::pointer(lparam);
@@ -475,22 +567,21 @@ fn start_menu(owner: HWND, lparam: LPARAM) {
     match subject {
         Subject::Group(name) => {
             let items = [
-                MenuItem::entry(win::MENU_RENAME_GROUP, "Rename group"),
-                MenuItem::entry(win::MENU_DELETE_GROUP, "Delete group"),
+                MenuItem::entry(menu::RENAME_GROUP, "Rename group"),
+                MenuItem::entry(menu::DELETE_GROUP, "Delete group"),
             ];
-            match win::context_menu(owner, &items) {
-                Ok(win::MENU_RENAME_GROUP) => {
+            match popup(owner, &items) {
+                menu::RENAME_GROUP => {
                     with(|app| {
                         let naming = Naming::Rename(name);
                         app.start.start_naming(naming, &app.renderer, &app.theme)
                     });
                 }
-                Ok(win::MENU_DELETE_GROUP) => {
+                menu::DELETE_GROUP => {
                     rename_group(&name, None);
                     with(|app| app.apply_lists());
                 }
-                Ok(_) => {}
-                Err(error) => log(&format!("menu: {error}")),
+                _ => {}
             }
         }
         Subject::App(subject) => {
@@ -508,42 +599,43 @@ fn start_menu(owner: HWND, lparam: LPARAM) {
                 .zip(&holds)
                 .enumerate()
                 .map(|(at, ((name, _), &held))| {
-                    MenuItem::checked(win::MENU_GROUP + at, name, held)
+                    MenuItem::checked(menu::GROUP + at, name, held)
                 })
                 .collect();
             if !choices.is_empty() {
                 choices.push(MenuItem::Separator);
             }
-            choices.push(MenuItem::entry(win::MENU_NEW_GROUP, "New group"));
+            choices.push(MenuItem::entry(menu::NEW_GROUP, "New group"));
 
             let pin = if pinned.is_empty() {
-                MenuItem::entry(win::MENU_PIN, "Pin to taskbar")
+                MenuItem::entry(menu::PIN, "Pin to taskbar")
             } else {
-                MenuItem::entry(win::MENU_UNPIN, "Unpin from taskbar")
+                MenuItem::entry(menu::UNPIN, "Unpin from taskbar")
             };
             let mut items = vec![pin, MenuItem::Submenu { label: "Groups".into(), items: choices }];
             if let Some(folder) = &folder {
                 let label = format!("Remove from {folder}");
-                items.push(MenuItem::entry(win::MENU_REMOVE_FROM_GROUP, &label));
+                items.push(MenuItem::entry(menu::REMOVE_FROM_GROUP, &label));
             }
 
-            match win::context_menu(owner, &items) {
-                Ok(win::MENU_PIN) => add_pin(&subject.path),
-                Ok(win::MENU_UNPIN) => remove_pins(&pinned),
-                Ok(win::MENU_NEW_GROUP) => {
+            match popup(owner, &items) {
+                0 => return,
+                menu::PIN => add_pin(&subject.path),
+                menu::UNPIN => remove_pins(&pinned),
+                menu::NEW_GROUP => {
                     with(|app| {
                         let naming = Naming::New(subject.path);
                         app.start.start_naming(naming, &app.renderer, &app.theme)
                     });
                     return;
                 }
-                Ok(win::MENU_REMOVE_FROM_GROUP) => {
+                menu::REMOVE_FROM_GROUP => {
                     if let Some(folder) = &folder {
                         remove_from_group(folder, &subject);
                     }
                 }
-                Ok(chosen) => {
-                    let Some(at) = chosen.checked_sub(win::MENU_GROUP) else { return };
+                chosen => {
+                    let Some(at) = chosen.checked_sub(menu::GROUP) else { return };
                     let Some((name, _)) = groups.get(at) else { return };
                     if holds[at] {
                         remove_from_group(name, &subject);
@@ -551,14 +643,157 @@ fn start_menu(owner: HWND, lparam: LPARAM) {
                         add_to_group(name, &subject.path);
                     }
                 }
-                Err(error) => {
-                    log(&format!("menu: {error}"));
-                    return;
-                }
             }
             with(|app| app.apply_lists());
         }
     }
+}
+
+fn report_wallpaper(result: Result<()>) {
+    if let Err(error) = result {
+        log(&format!("wallpaper: {error}"));
+    }
+}
+
+/// Reads what the wallpaper page shows. Explorer is asked, so nothing is
+/// borrowed while it answers.
+fn load_wallpaper() {
+    let chosen = with(|app| Ok(app.config.wallpaper_folder.as_deref().map(expanded))).flatten();
+    let folder = chosen.unwrap_or_else(wallpaper::pictures_folder);
+    let pictures = wallpaper::pictures(&folder);
+    let state = wallpaper::state().unwrap_or_else(|error| {
+        log(&format!("wallpaper: {error}"));
+        Default::default()
+    });
+    with(|app| {
+        app.settings.set_wallpaper(folder, pictures, state);
+        Ok(())
+    });
+}
+
+/// Ends a slideshow by putting each display's picture back on it.
+fn stop_slideshow(folder: &str) -> Result<()> {
+    let state = wallpaper::state()?;
+    if state.slideshow.is_some() {
+        // Nothing is reported between one picture and the next.
+        let other = wallpaper::pictures(folder).into_iter().next().unwrap_or_default();
+        for (monitor, picture) in state.monitors.iter().zip(&state.current) {
+            let picture = if picture.is_empty() { &other } else { picture };
+            wallpaper::set(Some(monitor), picture)?;
+        }
+    }
+    Ok(())
+}
+
+/// Carries out what was asked for in the settings window. Nothing is borrowed
+/// across pickers and Explorer, which pump messages.
+fn settings_request(owner: HWND, request: Request) {
+    let pick = |kind, title| dialog::pick(owner, kind, title);
+    let pin = |path: Option<String>| {
+        if let Some(path) = path {
+            add_pin(&path);
+            with(|app| app.apply_lists());
+        }
+    };
+    let chosen_monitor = || with(|app| Ok(app.settings.chosen_monitor())).flatten();
+    match request {
+        Request::Stay => return,
+        Request::Redraw => {}
+        Request::Close => {
+            with(|app| app.settings.close());
+            return;
+        }
+        Request::Preview(change) => {
+            with(|app| app.preview(&change));
+        }
+        Request::Save(changes) => {
+            let toggled = changes.iter().any(|c| matches!(c, Setting::Taskbar(_)));
+            let error = with(|app| {
+                app.save(&changes)?;
+                Ok(app.taskbar_error.clone())
+            });
+            if toggled {
+                report_taskbar(error);
+            }
+        }
+        Request::MovePin(from, to) => {
+            edit_settings(|text| config::swap_lines(text, "pin", from, to));
+            with(|app| app.apply_lists());
+        }
+        Request::RemovePin(at) => {
+            edit_settings(|text| config::remove_line(text, "pin", at));
+            with(|app| app.apply_lists());
+        }
+        Request::OpenFile => dock::open(&settings_path().to_string_lossy()),
+        Request::Reload => {
+            with(|app| {
+                app.config = load_config();
+                app.settings.set_pins(&app.config);
+                app.refresh()
+            });
+        }
+        Request::AddPin => pin(pick(Pick::File, w!("Pin an app or file"))),
+        Request::AddFolderPin => pin(pick(Pick::Folder, w!("Pin a folder"))),
+        Request::LoadWallpaper => load_wallpaper(),
+        Request::ChooseFolder => {
+            if let Some(folder) = pick(Pick::Folder, w!("Pictures to choose from")) {
+                with(|app| app.save(&[Setting::WallpaperFolder(folder)]));
+                load_wallpaper();
+            }
+        }
+        Request::AnotherPicture => {
+            if let Some(picture) = pick(Pick::Picture, w!("Set as wallpaper")) {
+                report_wallpaper(wallpaper::set(chosen_monitor().as_deref(), &picture));
+                load_wallpaper();
+            }
+        }
+        Request::SetWallpaper { monitor, path } => {
+            report_wallpaper(wallpaper::set(monitor.as_deref(), &path));
+            load_wallpaper();
+        }
+        Request::SetFit(fit) => {
+            report_wallpaper(wallpaper::set_fit(fit));
+            load_wallpaper();
+        }
+        Request::Slideshow(every) => {
+            let folder = with(|app| Ok(app.settings.folder().to_string())).unwrap_or_default();
+            report_wallpaper(match every {
+                Some(every) => wallpaper::slideshow(&folder, every),
+                None => stop_slideshow(&folder),
+            });
+            load_wallpaper();
+        }
+    }
+    with(|app| app.settings.render(&app.config, &app.theme, &app.renderer));
+}
+
+/// Messages for the settings window. `None` leaves them to be handled like any
+/// other window's.
+fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<bool> {
+    match message {
+        WM_KEYDOWN | WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN
+        | WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if let Some(request) = with(|app| app.settings_input(message, wparam, lparam)) {
+                settings_request(hwnd, request);
+            }
+        }
+        settings::REPAINT_MESSAGE => {
+            with(|app| app.settings.render(&app.config, &app.theme, &app.renderer));
+        }
+        WM_CLOSE => {
+            with(|app| app.settings.close());
+        }
+        WM_DPICHANGED => {
+            with(|app| {
+                app.settings.rescale()?;
+                app.settings.render(&app.config, &app.theme, &app.renderer)
+            });
+        }
+        // No right-click menu here.
+        WM_RBUTTONUP => {}
+        _ => return None,
+    }
+    Some(true)
 }
 
 /// Input and focus changes for the Start menu's window. `None` leaves the
@@ -628,6 +863,11 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
             return handled;
         }
     }
+    if hwnd.0 as isize == SETTINGS_WINDOW.get() {
+        if let Some(handled) = settings_message(hwnd, message, wparam, lparam) {
+            return handled;
+        }
+    }
     if message == SHELL_HOOK.get() {
         with(|app| app.taskbar.update(&app.renderer, &app.theme));
         return true;
@@ -643,7 +883,7 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     }
     match message {
         WM_RBUTTONUP => {
-            menu(hwnd, lparam);
+            panel_menu(hwnd, lparam);
             true
         }
         WM_TIMER => with(|app| app.timer(hwnd, wparam)).is_some(),
