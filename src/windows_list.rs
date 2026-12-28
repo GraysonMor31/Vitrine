@@ -155,9 +155,9 @@ fn post(id: isize, message: u32, wparam: usize) {
     let _ = unsafe { PostMessageW(Some(handle(id)), message, WPARAM(wparam), LPARAM(0)) };
 }
 
-/// Presses the Windows key, with `letter` if given, to open Windows' own
-/// Start menu, quick settings (A) or notifications (N).
-pub fn windows_key(letter: Option<char>) {
+/// Presses the Windows key with `letter`, to open Windows' own quick settings
+/// (A) or notifications (N).
+pub fn windows_key(letter: char) {
     let key = |key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -165,14 +165,14 @@ pub fn windows_key(letter: Option<char>) {
         },
     };
     let down = KEYBD_EVENT_FLAGS(0);
-    let mut inputs = vec![key(VK_LWIN, down)];
-    if let Some(letter) = letter {
-        // Virtual-key codes for letters are their upper-case ASCII values.
-        let code = VIRTUAL_KEY(letter.to_ascii_uppercase() as u16);
-        inputs.push(key(code, down));
-        inputs.push(key(code, KEYEVENTF_KEYUP));
-    }
-    inputs.push(key(VK_LWIN, KEYEVENTF_KEYUP));
+    // Virtual-key codes for letters are their upper-case ASCII values.
+    let code = VIRTUAL_KEY(letter.to_ascii_uppercase() as u16);
+    let inputs = [
+        key(VK_LWIN, down),
+        key(code, down),
+        key(code, KEYEVENTF_KEYUP),
+        key(VK_LWIN, KEYEVENTF_KEYUP),
+    ];
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 

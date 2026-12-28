@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod apps;
 mod buttons;
 mod clock;
 mod config;
@@ -12,7 +13,9 @@ mod icons;
 mod island;
 mod layout;
 mod native;
+mod search;
 mod spring;
+mod start;
 mod taskbar;
 mod theme;
 mod win;

@@ -1,4 +1,4 @@
-//! Dock and taskbar geometry. No Windows calls.
+//! Dock, taskbar and Start menu geometry. No Windows calls.
 
 /// A rectangle in physical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -67,6 +67,128 @@ impl BarLayout {
             Some(Target::Clock)
         } else {
             self.apps.iter().position(|b| b.contains(x, y)).map(Target::App)
+        }
+    }
+}
+
+/// An arrow key in the Start menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// The Start menu: a search box over one scrolling column, which holds a grid
+/// of pinned apps and then a list. Items are numbered grid first.
+#[derive(Debug)]
+pub struct StartLayout {
+    pub search: Bounds,
+    /// The part of the window the column scrolls in.
+    pub view: Bounds,
+    /// Headings and items are placed from the top of the unscrolled column;
+    /// [`StartLayout::on_screen`] turns them into window positions.
+    pub pinned_title: Option<Bounds>,
+    pub list_title: Bounds,
+    pub items: Vec<Bounds>,
+    pinned: usize,
+    columns: usize,
+    height: f32,
+}
+
+impl StartLayout {
+    pub fn new(width: f32, height: f32, pinned: usize, listed: usize, scale: f32) -> Self {
+        let pad = 16.0 * scale;
+        let search = Bounds { x: pad, y: pad, w: width - pad * 2.0, h: 40.0 * scale };
+        let top = search.y + search.h + 8.0 * scale;
+        let view = Bounds { x: pad, y: top, w: search.w, h: (height - top - pad / 2.0).max(0.0) };
+
+        let columns = 5;
+        let (title, cell, row) = (32.0 * scale, 80.0 * scale, 36.0 * scale);
+        let mut y = 0.0;
+        let heading = |y: &mut f32| {
+            let area = Bounds { x: 0.0, y: *y, w: view.w, h: title };
+            *y += title;
+            area
+        };
+
+        let mut items = Vec::with_capacity(pinned + listed);
+        let pinned_title = (pinned > 0).then(|| heading(&mut y));
+        let wide = view.w / columns as f32;
+        for index in 0..pinned {
+            let (column, line) = ((index % columns) as f32, (index / columns) as f32);
+            items.push(Bounds { x: column * wide, y: y + line * cell, w: wide, h: cell });
+        }
+        y += pinned.div_ceil(columns) as f32 * cell;
+
+        let list_title = heading(&mut y);
+        for _ in 0..listed {
+            items.push(Bounds { x: 0.0, y, w: view.w, h: row });
+            y += row;
+        }
+        Self { search, view, pinned_title, list_title, items, pinned, columns, height: y }
+    }
+
+    pub fn is_pinned(&self, index: usize) -> bool {
+        index < self.pinned
+    }
+
+    pub fn max_scroll(&self) -> f32 {
+        (self.height - self.view.h).max(0.0)
+    }
+
+    pub fn on_screen(&self, area: Bounds, scroll: f32) -> Bounds {
+        Bounds { x: self.view.x + area.x, y: self.view.y + area.y - scroll, ..area }
+    }
+
+    /// The item under a point in the window. Scrolled-out parts do not count.
+    pub fn hit(&self, x: f32, y: f32, scroll: f32) -> Option<usize> {
+        if !self.view.contains(x, y) {
+            return None;
+        }
+        let (x, y) = (x - self.view.x, y - self.view.y + scroll);
+        self.items.iter().position(|area| area.contains(x, y))
+    }
+
+    /// The nearest scroll position that shows item `index` in full. The first
+    /// row of each section brings its heading along.
+    pub fn reveal(&self, index: usize, scroll: f32) -> f32 {
+        let Some(area) = self.items.get(index) else { return scroll };
+        let heading = if index < self.columns.min(self.pinned) {
+            self.pinned_title
+        } else {
+            (index == self.pinned).then_some(self.list_title)
+        };
+        let top = heading.map_or(area.y, |heading| heading.y);
+        let bottom = area.y + area.h;
+        scroll.max(bottom - self.view.h).min(top).clamp(0.0, self.max_scroll())
+    }
+
+    /// Where an arrow key goes from item `index`.
+    pub fn step(&self, index: usize, direction: Move) -> usize {
+        let last = self.items.len().saturating_sub(1);
+        let index = index.min(last);
+        let columns = self.columns;
+        if index < self.pinned {
+            let end = self.pinned - 1;
+            match direction {
+                Move::Left => index.saturating_sub(1),
+                Move::Right => (index + 1).min(end),
+                Move::Up => index.checked_sub(columns).unwrap_or(index),
+                Move::Down if index / columns < end / columns => (index + columns).min(end),
+                // Off the bottom of the grid, into the list.
+                Move::Down => self.pinned.min(last),
+            }
+        } else {
+            match direction {
+                Move::Up if index == self.pinned && self.pinned > 0 => {
+                    (self.pinned - 1) / columns * columns
+                }
+                Move::Up => index.saturating_sub(1),
+                Move::Down => (index + 1).min(last),
+                Move::Left | Move::Right => index,
+            }
         }
     }
 }
@@ -189,6 +311,53 @@ mod tests {
             let end = bar.apps.last().map_or(bar.start.x + bar.start.w, |b| b.x + b.w);
             assert!(bar.start.x >= 0.0 && end <= bar.quick.x, "{count} apps overflow");
         }
+    }
+
+    #[test]
+    fn start_menu_hits_what_is_visible() {
+        let menu = StartLayout::new(600.0, 600.0, 7, 30, 1.0);
+        let first = menu.on_screen(menu.items[0], 0.0);
+        assert_eq!(menu.hit(first.x + 1.0, first.y + 1.0, 0.0), Some(0));
+        // The search box covers whatever has scrolled under it.
+        assert_eq!(menu.hit(menu.search.x + 1.0, menu.search.y + 1.0, 100.0), None);
+        let end = menu.max_scroll();
+        let last = menu.on_screen(menu.items[36], end);
+        assert_eq!(last.y + last.h, menu.view.y + menu.view.h);
+        assert_eq!(menu.hit(last.x + 1.0, last.y + 1.0, end), Some(36));
+    }
+
+    #[test]
+    fn start_menu_arrows_cross_between_grid_and_list() {
+        // Seven pins make rows of five and two.
+        let menu = StartLayout::new(600.0, 600.0, 7, 3, 1.0);
+        assert_eq!(menu.step(1, Move::Down), 6);
+        assert_eq!(menu.step(4, Move::Down), 6);
+        assert_eq!(menu.step(6, Move::Down), 7);
+        assert_eq!(menu.step(7, Move::Up), 5);
+        assert_eq!(menu.step(9, Move::Down), 9);
+        assert_eq!(menu.step(0, Move::Up), 0);
+        assert_eq!(menu.step(6, Move::Right), 6);
+        let list_only = StartLayout::new(600.0, 600.0, 0, 3, 1.0);
+        assert_eq!(list_only.step(0, Move::Up), 0);
+    }
+
+    #[test]
+    fn start_menu_scrolls_just_far_enough() {
+        let menu = StartLayout::new(600.0, 400.0, 5, 40, 1.0);
+        let scrolled = menu.reveal(30, 0.0);
+        let item = menu.on_screen(menu.items[30], scrolled);
+        assert_eq!(item.y + item.h, menu.view.y + menu.view.h);
+        assert_eq!(menu.reveal(30, scrolled), scrolled);
+        // Going back to the top brings the heading back too.
+        assert_eq!(menu.reveal(0, scrolled), 0.0);
+    }
+
+    #[test]
+    fn an_empty_start_menu_does_not_panic() {
+        let menu = StartLayout::new(600.0, 400.0, 0, 0, 1.0);
+        assert_eq!(menu.max_scroll(), 0.0);
+        assert_eq!(menu.step(0, Move::Down), 0);
+        assert_eq!(menu.reveal(0, 0.0), 0.0);
     }
 
     #[test]

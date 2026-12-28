@@ -1,7 +1,7 @@
 # Vitrine
 
-A small glass shell for Windows 11, written in Rust: a dock, a dynamic island
-and a taskbar. Start menu, wallpaper and personalization, and fast local file
+A small glass shell for Windows 11, written in Rust: a dock, a dynamic island,
+a taskbar and a Start menu. Wallpaper and personalization, and fast local file
 search are still to come.
 
 ## Build (from WSL or Linux)
@@ -35,6 +35,8 @@ and `cargo test` work as usual.
 - **Dock** along the bottom with your pinned items, magnified on hover.
 - **Island** at the top: a clock that opens into date, memory and battery.
 - **Taskbar** (off by default): replaces the Windows taskbar and the dock.
+- **Start menu**: pinned and installed apps, filtered as you type. Opens from
+  the taskbar.
 - Live blur, rounded glass, light/dark and accent color from Windows. Solid
   when Windows transparency effects are off.
 - Hides while something is full-screen.
@@ -49,7 +51,8 @@ Turn it on with **Use Vitrine taskbar** in the right-click menu, or
 `taskbar = true` in the settings.
 
 - Start, then pinned and running apps in the middle; quick settings and clock on
-  the right. Start, quick settings and notifications open Windows' own.
+  the right. Start opens Vitrine's menu; quick settings and notifications open
+  Windows' own.
 - Click an app to open it, bring it forward or minimize it. Repeated clicks walk
   through its windows. Middle-click opens another window.
 - **No tray icons yet.** Turn the taskbar off when you need one.
@@ -72,6 +75,20 @@ killed, the next start restores it, or run this while Vitrine is not running:
 By hand: Settings, Personalization, Taskbar, Taskbar behaviors, and turn off
 automatic hiding. Then restart Explorer or sign out.
 
+## Start menu
+
+Click the grid button on the taskbar. It has a search box, your `pin` items in a
+grid, and every installed app (the list Windows' own "All apps" shows).
+
+- Type to filter by name. Names that start with what you typed come first.
+- Click an app, or move with the arrow keys and press Enter. While searching,
+  Enter opens the first result.
+- Escape, the Start button, or clicking anywhere else closes it.
+- It searches app names only: no files, no web.
+
+The Windows key still opens Windows' own Start menu. The list is read when the
+menu first opens and re-read each time after that, so new installs show up.
+
 ## Design
 
 | Choice | Why |
@@ -84,11 +101,12 @@ automatic hiding. Then restart Explorer or sign out.
 | File | Contents |
 | --- | --- |
 | `glass.rs`, `draw.rs` | The reusable glass panel and drawing helpers |
-| `dock.rs`, `island.rs`, `taskbar.rs` | The panels |
+| `dock.rs`, `island.rs`, `taskbar.rs`, `start.rs` | The panels |
+| `apps.rs` | Reading the installed apps |
 | `native.rs` | Hiding and restoring the Windows taskbar |
 | `windows_list.rs` | Reading and controlling open windows |
 | `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
-| `buttons.rs`, `layout.rs`, `spring.rs`, `config.rs`, `clock.rs` | Plain logic with unit tests |
+| `buttons.rs`, `layout.rs`, `search.rs`, `spring.rs`, `config.rs`, `clock.rs` | Plain logic with unit tests |
 | `theme.rs`, `icons.rs` | Colors and shell icons |
 
 Check the memory budget while it runs:
@@ -108,8 +126,8 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
    - Budget risk: at roughly 35 to 40 bytes per file, a million files is about
      40 MB and three million is past 100 MB. With several large drives you may
      need to choose which to index, or keep part of the index on disk.
-3. **Start menu.** A glass launcher on the Win key (low-level keyboard hook),
-   sharing the search index.
+3. **Start menu.** File results from the search index, pinning from the menu,
+   and possibly opening on the Win key, which needs a low-level keyboard hook.
 4. **Island extras.** Media controls, volume, notifications.
 5. **Wallpaper and personalization.** `IDesktopWallpaper` for per-monitor
    pictures and slideshows, then accent and theme controls.

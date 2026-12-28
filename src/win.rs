@@ -1,4 +1,4 @@
-//! Window creation and the small Win32 helpers shared by the dock and island.
+//! Window creation and the small Win32 helpers shared by the panels.
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -6,8 +6,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed, GWL_STYLE,
-    MF_CHECKED, WS_CAPTION,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed, GWL_EXSTYLE,
+    GWL_STYLE, MF_CHECKED, WINDOW_EX_STYLE, WS_CAPTION,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -58,9 +58,18 @@ pub fn register_class() -> Result<()> {
 /// A topmost window that never takes focus, stays off Alt+Tab, and has no
 /// bitmap of its own: everything visible comes from the compositor.
 pub fn create_overlay(title: PCWSTR) -> Result<HWND> {
+    create(title, WS_EX_NOACTIVATE)
+}
+
+/// The same, but it can be activated, so it can be typed into.
+pub fn create_popup(title: PCWSTR) -> Result<HWND> {
+    create(title, WINDOW_EX_STYLE(0))
+}
+
+fn create(title: PCWSTR, focus: WINDOW_EX_STYLE) -> Result<HWND> {
     unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | focus,
             CLASS,
             title,
             WS_POPUP,
@@ -82,7 +91,9 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_MOUSEACTIVATE {
+    if message == WM_MOUSEACTIVATE
+        && unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0 != 0
+    {
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if crate::app::handle(hwnd, message, wparam.0, lparam) {
