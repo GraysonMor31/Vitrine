@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::UI::Color;
 
+use crate::color::Rgb;
 use crate::config::{Config, ThemeChoice};
 
 #[derive(Clone, Copy)]
@@ -56,33 +57,51 @@ fn accent() -> D2D1_COLOR_F {
     rgba(channel(16), channel(8), channel(0), 1.0)
 }
 
+pub const fn color(rgb: Rgb) -> D2D1_COLOR_F {
+    rgba(rgb.0 as f32 / 255.0, rgb.1 as f32 / 255.0, rgb.2 as f32 / 255.0, 1.0)
+}
+
 pub fn current(config: &Config) -> Theme {
-    let light = match config.theme {
-        ThemeChoice::Light => true,
-        ThemeChoice::Dark => false,
-        ThemeChoice::Auto => personalize_flag(w!("SystemUsesLightTheme"), false),
+    // A chosen glass colour decides for itself which way the text goes.
+    let light = match (config.glass_color, config.theme) {
+        (Some(glass), _) => glass.is_light(),
+        (None, ThemeChoice::Light) => true,
+        (None, ThemeChoice::Dark) => false,
+        (None, ThemeChoice::Auto) => personalize_flag(w!("SystemUsesLightTheme"), false),
     };
     // With transparency effects off there is no blur, so go solid.
     let transparent = personalize_flag(w!("EnableTransparency"), true);
     let alpha = if transparent { (config.tint * 255.0) as u8 } else { 255 };
+    let default = if light { Rgb(243, 243, 246) } else { Rgb(24, 24, 28) };
+    let Rgb(r, g, b) = config.glass_color.unwrap_or(default);
+    let tint = Color { A: alpha, R: r, G: g, B: b };
+    let accent = config.accent.map_or_else(accent, color);
 
     if light {
         Theme {
-            tint: Color { A: alpha, R: 243, G: 243, B: 246 },
+            tint,
             text: rgba(0.08, 0.08, 0.10, 1.0),
             subtle: rgba(0.08, 0.08, 0.10, 0.62),
             rim: rgba(1.0, 1.0, 1.0, 0.65),
-            accent: accent(),
+            accent,
             hover: rgba(0.0, 0.0, 0.0, 0.07),
         }
     } else {
         Theme {
-            tint: Color { A: alpha, R: 24, G: 24, B: 28 },
+            tint,
             text: rgba(1.0, 1.0, 1.0, 1.0),
             subtle: rgba(1.0, 1.0, 1.0, 0.66),
             rim: rgba(1.0, 1.0, 1.0, 0.18),
-            accent: accent(),
+            accent,
             hover: rgba(1.0, 1.0, 1.0, 0.12),
         }
+    }
+}
+
+impl Theme {
+    /// The tint for windows whose words must stay readable: menus and the
+    /// settings. Never clearer than `floor`.
+    pub fn solid_tint(&self, floor: u8) -> Color {
+        Color { A: self.tint.A.max(floor), ..self.tint }
     }
 }

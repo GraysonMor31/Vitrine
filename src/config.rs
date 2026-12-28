@@ -1,11 +1,17 @@
 //! The settings file: plain `key = value` lines, so no parser crate is needed.
 //! No Windows calls.
 
+use crate::color::Rgb;
+
 pub const DEFAULT_TEXT: &str = "\
-# Vitrine settings. Right-click the dock or island and choose Reload after saving.
+# Vitrine settings. Change them in the settings window (right-click the taskbar
+# or dock), or edit this file and press Reload there.
 
 # auto, dark or light
 theme = auto
+# the colour of the glass and of highlights: auto, or #rrggbb
+glass_color = auto
+accent = auto
 # 0.0 (clear glass) to 1.0 (solid)
 tint = 0.45
 # dock icon size, 24 to 96
@@ -35,9 +41,71 @@ pub enum ThemeChoice {
     Light,
 }
 
+impl ThemeChoice {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+/// One value the settings window can change.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Theme(ThemeChoice),
+    /// `None` follows the theme.
+    GlassColor(Option<Rgb>),
+    /// `None` follows the Windows accent.
+    Accent(Option<Rgb>),
+    Tint(f32),
+    IconSize(f32),
+    Magnification(f32),
+    Clock24h(bool),
+    Taskbar(bool),
+    WallpaperFolder(String),
+}
+
+impl Setting {
+    /// The line for the settings file, as `(key, value)`.
+    pub fn line(&self) -> (&'static str, String) {
+        let colour = |colour: &Option<Rgb>| colour.map_or("auto".to_string(), Rgb::hex);
+        match self {
+            Self::Theme(choice) => ("theme", choice.name().to_string()),
+            Self::GlassColor(value) => ("glass_color", colour(value)),
+            Self::Accent(value) => ("accent", colour(value)),
+            Self::Tint(value) => ("tint", format!("{value:.2}")),
+            Self::IconSize(value) => ("icon_size", format!("{value:.0}")),
+            Self::Magnification(value) => ("magnification", format!("{value:.2}")),
+            Self::Clock24h(value) => ("clock_24h", value.to_string()),
+            Self::Taskbar(value) => ("taskbar", value.to_string()),
+            Self::WallpaperFolder(value) => ("wallpaper_folder", value.clone()),
+        }
+    }
+
+    pub fn apply(&self, config: &mut Config) {
+        match self {
+            Self::Theme(value) => config.theme = *value,
+            Self::GlassColor(value) => config.glass_color = *value,
+            Self::Accent(value) => config.accent = *value,
+            Self::Tint(value) => config.tint = *value,
+            Self::IconSize(value) => config.icon_size = *value,
+            Self::Magnification(value) => config.magnification = *value,
+            Self::Clock24h(value) => config.clock_24h = *value,
+            Self::Taskbar(value) => config.taskbar = *value,
+            Self::WallpaperFolder(value) => config.wallpaper_folder = Some(value.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub theme: ThemeChoice,
+    pub glass_color: Option<Rgb>,
+    pub accent: Option<Rgb>,
+    /// The folder the wallpaper page shows, as written.
+    pub wallpaper_folder: Option<String>,
     pub tint: f32,
     pub icon_size: f32,
     pub magnification: f32,
@@ -53,6 +121,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::Auto,
+            glass_color: None,
+            accent: None,
+            wallpaper_folder: None,
             tint: 0.45,
             icon_size: 48.0,
             magnification: 0.45,
@@ -107,6 +178,11 @@ pub fn parse(text: &str) -> Config {
                     "light" => ThemeChoice::Light,
                     _ => ThemeChoice::Auto,
                 }
+            }
+            "glass_color" => config.glass_color = Rgb::parse(value),
+            "accent" => config.accent = Rgb::parse(value),
+            "wallpaper_folder" if !value.is_empty() => {
+                config.wallpaper_folder = Some(unquoted(value).to_string());
             }
             "tint" => set_number(&mut config.tint, value, 0.0, 1.0),
             "icon_size" => set_number(&mut config.icon_size, value, 24.0, 96.0),
@@ -175,6 +251,34 @@ pub fn edit_lines(text: &str, key: &str, edit: impl Fn(&str) -> Option<String>) 
         Some(if new == value { line.to_string() } else { format!("{key} = {new}") })
     });
     lines.map(|line| line + "\n").collect()
+}
+
+/// Where the values of a repeating `key` are. Empty values are not counted, as
+/// in [`parse`].
+fn places(lines: &[&str], key: &str) -> Vec<usize> {
+    (0..lines.len())
+        .filter(|&at| value_of(lines[at], key).is_some_and(|value| !value.is_empty()))
+        .collect()
+}
+
+/// Returns `text` with the `from`th and `to`th values of a repeating `key`
+/// having swapped lines.
+pub fn swap_lines(text: &str, key: &str, from: usize, to: usize) -> String {
+    let mut lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    let found = places(&lines, key);
+    if let (Some(&a), Some(&b)) = (found.get(from), found.get(to)) {
+        lines.swap(a, b);
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Returns `text` without the line of the `index`th value of a repeating `key`.
+pub fn remove_line(text: &str, key: &str, index: usize) -> String {
+    let mut lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    if let Some(&at) = places(&lines, key).get(index) {
+        lines.remove(at);
+    }
+    lines.join("\n") + "\n"
 }
 
 fn set_number(slot: &mut f32, value: &str, min: f32, max: f32) {
@@ -246,6 +350,39 @@ mod tests {
         assert_eq!(kept, "# pin = note\npin = \"a\"\n\ntheme = dark\n");
         let renamed = edit_lines(text, "pin", |path| Some(path.to_uppercase()));
         assert_eq!(renamed, "# pin = note\npin = A\npin = B\n\ntheme = dark\n");
+    }
+
+    #[test]
+    fn settings_write_lines_that_read_back() {
+        let changes = [
+            Setting::Theme(ThemeChoice::Light),
+            Setting::GlassColor(Some(Rgb(1, 2, 3))),
+            Setting::Accent(None),
+            Setting::Tint(0.8),
+            Setting::IconSize(64.0),
+            Setting::Magnification(0.2),
+            Setting::Clock24h(true),
+            Setting::Taskbar(true),
+            Setting::WallpaperFolder("C:\\Pictures".to_string()),
+        ];
+        let mut text = DEFAULT_TEXT.to_string();
+        let mut expected = parse(DEFAULT_TEXT);
+        for change in &changes {
+            let (key, value) = change.line();
+            text = set_value(&text, key, &value);
+            change.apply(&mut expected);
+        }
+        let read = parse(&text);
+        assert_eq!(format!("{read:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn lines_of_one_kind_swap_places() {
+        let text = "pin = a\n# pin = x\npin =\ntheme = dark\npin = b\n";
+        assert_eq!(swap_lines(text, "pin", 0, 1), "pin = b\n# pin = x\npin =\ntheme = dark\npin = a\n");
+        assert_eq!(swap_lines(text, "pin", 1, 2), text);
+        assert_eq!(remove_line(text, "pin", 1), "pin = a\n# pin = x\npin =\ntheme = dark\n");
+        assert_eq!(remove_line(text, "pin", 2), text);
     }
 
     #[test]

@@ -1,13 +1,9 @@
 //! Window creation and the small Win32 helpers shared by the panels.
 
-use windows::core::{w, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed, GWL_EXSTYLE,
-    GWL_STYLE, MF_CHECKED, WINDOW_EX_STYLE, WS_CAPTION,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -15,47 +11,14 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    LoadCursorW, RegisterClassW, SetForegroundWindow, SystemParametersInfoW, TrackPopupMenu,
-    HMENU, IDC_ARROW, MA_NOACTIVATE, MF_POPUP, MF_SEPARATOR, MF_STRING, SPI_GETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_MOUSEACTIVATE,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, IsZoomed, LoadCursorW, RegisterClassW, SystemParametersInfoW, GWL_EXSTYLE,
+    GWL_STYLE, IDC_ARROW, MA_NOACTIVATE, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINDOW_EX_STYLE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS: PCWSTR = w!("Vitrine.Overlay");
-
-pub const MENU_SETTINGS: usize = 1;
-pub const MENU_RELOAD: usize = 2;
-pub const MENU_QUIT: usize = 3;
-pub const MENU_TASKBAR: usize = 4;
-pub const MENU_NEW_WINDOW: usize = 5;
-pub const MENU_CLOSE_WINDOWS: usize = 6;
-pub const MENU_PIN: usize = 7;
-pub const MENU_UNPIN: usize = 8;
-pub const MENU_NEW_GROUP: usize = 9;
-pub const MENU_REMOVE_FROM_GROUP: usize = 10;
-pub const MENU_RENAME_GROUP: usize = 11;
-pub const MENU_DELETE_GROUP: usize = 12;
-/// Plus the group's position in the list.
-pub const MENU_GROUP: usize = 100;
-
-pub enum MenuItem {
-    Entry { id: usize, label: HSTRING, checked: bool },
-    Submenu { label: HSTRING, items: Vec<MenuItem> },
-    Separator,
-}
-
-impl MenuItem {
-    pub fn entry(id: usize, label: &str) -> Self {
-        Self::checked(id, label, false)
-    }
-
-    pub fn checked(id: usize, label: &str, checked: bool) -> Self {
-        // A lone ampersand would underline the next letter instead of showing.
-        Self::Entry { id, label: label.replace('&', "&&").into(), checked }
-    }
-}
 
 fn instance() -> Result<HINSTANCE> {
     Ok(unsafe { GetModuleHandleW(None)? }.into())
@@ -75,21 +38,28 @@ pub fn register_class() -> Result<()> {
     Ok(())
 }
 
+const PANEL: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0);
+
 /// A topmost window that never takes focus, stays off Alt+Tab, and has no
 /// bitmap of its own: everything visible comes from the compositor.
 pub fn create_overlay(title: PCWSTR) -> Result<HWND> {
-    create(title, WS_EX_NOACTIVATE)
+    create(title, PANEL | WS_EX_NOACTIVATE)
 }
 
 /// The same, but it can be activated, so it can be typed into.
 pub fn create_popup(title: PCWSTR) -> Result<HWND> {
-    create(title, WINDOW_EX_STYLE(0))
+    create(title, PANEL)
 }
 
-fn create(title: PCWSTR, focus: WINDOW_EX_STYLE) -> Result<HWND> {
+/// An ordinary application window, still drawn by the compositor.
+pub fn create_window(title: PCWSTR) -> Result<HWND> {
+    create(title, WS_EX_APPWINDOW)
+}
+
+fn create(title: PCWSTR, style: WINDOW_EX_STYLE) -> Result<HWND> {
     unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | focus,
+            WS_EX_NOREDIRECTIONBITMAP | style,
             CLASS,
             title,
             WS_POPUP,
@@ -115,6 +85,13 @@ unsafe extern "system" fn window_proc(
         && unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0 != 0
     {
         return LRESULT(MA_NOACTIVATE as isize);
+    }
+    // Answered here: Windows then moves the window itself, with nothing of
+    // ours borrowed while it does.
+    if message == WM_NCHITTEST {
+        if let Some(hit) = crate::settings::hit_test(hwnd, lparam) {
+            return LRESULT(hit as isize);
+        }
     }
     if crate::app::handle(hwnd, message, wparam.0, lparam) {
         return LRESULT(0);
@@ -171,6 +148,11 @@ pub fn fullscreen_app_running() -> bool {
 pub fn foreground_fills_screen() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
+        // Overlays from recorders, GPU tools and remote control cover the
+        // screen but let clicks through to what is under them.
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+            return false;
+        }
         let mut class = [0u16; 64];
         let length = GetClassNameW(hwnd, &mut class) as usize;
         // The desktop covers the screen too.
@@ -199,49 +181,5 @@ pub fn foreground_fills_screen() -> bool {
             && window.top <= screen.top
             && window.right >= screen.right
             && window.bottom >= screen.bottom
-    }
-}
-
-/// Destroying the menu returned also destroys its submenus.
-fn build_menu(items: &[MenuItem]) -> Result<HMENU> {
-    unsafe {
-        let menu = CreatePopupMenu()?;
-        for item in items {
-            match item {
-                MenuItem::Entry { id, label, checked } => {
-                    let tick = if *checked { MF_CHECKED } else { MF_STRING };
-                    AppendMenuW(menu, MF_STRING | tick, *id, label)?;
-                }
-                MenuItem::Submenu { label, items } => {
-                    let inner = build_menu(items)?;
-                    AppendMenuW(menu, MF_POPUP, inner.0 as usize, label)?;
-                }
-                MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?,
-            }
-        }
-        Ok(menu)
-    }
-}
-
-/// Shows the right-click menu and returns the chosen `MENU_*` id, or 0.
-/// This runs its own message loop, so call it with no app state borrowed.
-pub fn context_menu(owner: HWND, items: &[MenuItem]) -> Result<usize> {
-    unsafe {
-        let menu = build_menu(items)?;
-        let mut point = POINT::default();
-        GetCursorPos(&mut point)?;
-        // Without this the menu does not close when clicking elsewhere.
-        let _ = SetForegroundWindow(owner);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            None,
-            owner,
-            None,
-        );
-        DestroyMenu(menu)?;
-        Ok(chosen.0 as usize)
     }
 }

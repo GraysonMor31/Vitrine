@@ -1,8 +1,8 @@
 # Vitrine
 
 A small glass shell for Windows 11, written in Rust: a dock, a dynamic island,
-a taskbar and a Start menu. Wallpaper and personalization, and fast local file
-search are still to come.
+a taskbar, a Start menu and settings for colors and wallpaper. Fast local file
+search is still to come.
 
 ## Build (from WSL or Linux)
 
@@ -37,18 +37,33 @@ and `cargo test` work as usual.
 - **Taskbar** (off by default): replaces the Windows taskbar and the dock.
 - **Start menu**: pinned apps, your own groups and everything installed,
   filtered as you type. Opens from the taskbar.
-- Live blur, rounded glass, light/dark and accent color from Windows. Solid
-  when Windows transparency effects are off.
+- Live blur and rounded glass, following Windows' light/dark and accent color
+  until you choose your own. Solid when Windows transparency effects are off.
 - Hides while something is full-screen.
 
-Right-click any of them for settings, reload, the taskbar switch or quit.
-Settings are in `%APPDATA%\Vitrine\config.txt`; errors go to `vitrine.log`
-beside it. Primary monitor only for now.
+Right-click any of them for **Settings**, the taskbar switch or quit. Primary
+monitor only for now.
+
+## Settings
+
+| Page | What it changes |
+| --- | --- |
+| Appearance | Theme, glass color, accent color, glass opacity |
+| Taskbar and dock | Which bar is used, clock style, dock icon size and magnification |
+| Pinned apps | Add, reorder and remove pins |
+| Wallpaper | Pick from a folder, fit, per display, slideshow |
+
+Changes apply at once. Colors are presets or your own, mixed with sliders.
+Wallpaper changes are made to Windows' own setting, so they stay after Vitrine
+quits.
+
+Everything Vitrine itself remembers is in `%APPDATA%\Vitrine\config.txt`, plain
+`key = value` lines that you can still edit by hand; press **Reload** in the
+window afterwards. Errors go to `vitrine.log` beside it.
 
 ## Taskbar
 
-Turn it on with **Use Vitrine taskbar** in the right-click menu, or
-`taskbar = true` in the settings.
+Turn it on with **Use Vitrine taskbar** in the right-click menu or the settings.
 
 - Start, then pinned and running apps in the middle; quick settings and clock on
   the right. Start opens Vitrine's menu; quick settings and notifications open
@@ -125,11 +140,13 @@ group = Games | shell:AppsFolder\Valve.Steam
 | --- | --- |
 | `glass.rs`, `draw.rs` | The reusable glass panel and drawing helpers |
 | `dock.rs`, `island.rs`, `taskbar.rs`, `start.rs` | The panels |
+| `menu.rs`, `settings.rs` | The right-click menu and the settings window |
+| `wallpaper.rs`, `dialog.rs` | Windows' wallpaper setting and file pickers |
 | `apps.rs` | Reading the installed apps |
 | `native.rs` | Hiding and restoring the Windows taskbar |
 | `windows_list.rs` | Reading and controlling open windows |
 | `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
-| `buttons.rs`, `layout.rs`, `search.rs`, `spring.rs`, `config.rs`, `clock.rs` | Plain logic with unit tests |
+| `buttons.rs`, `layout.rs`, `search.rs`, `spring.rs`, `config.rs`, `color.rs`, `clock.rs` | Plain logic with unit tests |
 | `theme.rs`, `icons.rs` | Colors and shell icons |
 
 Check the memory budget while it runs:
@@ -153,8 +170,7 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
    and groups, and possibly opening on the Win key, which needs a low-level
    keyboard hook.
 4. **Island extras.** Media controls, volume, notifications.
-5. **Wallpaper and personalization.** `IDesktopWallpaper` for per-monitor
-   pictures and slideshows, then accent and theme controls.
+5. **Personalization.** Fonts, sizes and rounding, and wallpapers that move.
 
 ## References
 

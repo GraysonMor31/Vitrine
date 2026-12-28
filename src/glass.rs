@@ -26,7 +26,9 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE,
+};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionColorBrush, CompositionDrawingSurface, CompositionGraphicsDevice,
@@ -169,9 +171,23 @@ impl Glass {
         })
     }
 
-    /// Moves and sizes the window, in screen pixels.
+    /// An ordinary window, which others can cover.
+    pub fn window(renderer: &Renderer, title: PCWSTR) -> Result<Self> {
+        Self::on(renderer, win::create_window(title)?)
+    }
+
+    /// Moves and sizes the window, in screen pixels, above everything.
     pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
-        unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE)? };
+        self.place_after(HWND_TOPMOST, x, y, w, h)
+    }
+
+    /// The same for an ordinary window, which comes to the front of its kind.
+    pub fn place_normal(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        self.place_after(HWND_TOP, x, y, w, h)
+    }
+
+    fn place_after(&mut self, after: HWND, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        unsafe { SetWindowPos(self.hwnd, Some(after), x, y, w, h, SWP_NOACTIVATE)? };
         if self.size != (w, h) {
             let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
             unsafe { interop.Resize(SIZE { cx: w, cy: h })? };
