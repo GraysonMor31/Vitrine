@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -52,7 +53,7 @@ impl WindowList {
                 let window = self.known.remove(&(id, process)).unwrap_or_else(|| OpenWindow {
                     id,
                     exe: program(process),
-                    app_id: app_id(handle(id)),
+                    app_id: app_id(handle(id)).or_else(|| package_app_id(process)),
                 });
                 known.insert((id, process), window.clone());
                 Some(window)
@@ -125,6 +126,22 @@ fn app_id(hwnd: HWND) -> Option<String> {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
         let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?.to_string();
         (!value.is_empty()).then_some(value)
+    }
+}
+
+/// Packaged apps often leave their windows unlabelled, but the process knows.
+/// Their program's path changes with every update, so the id is what to pin.
+fn package_app_id(process: u32) -> Option<String> {
+    unsafe {
+        let opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let mut buffer = [0u16; 256];
+        let mut length = buffer.len() as u32;
+        let asked =
+            GetApplicationUserModelId(opened, &mut length, Some(PWSTR(buffer.as_mut_ptr())));
+        let _ = CloseHandle(opened);
+        // The length counts the closing zero.
+        let length = (length as usize).checked_sub(1)?;
+        (asked == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buffer[..length]))
     }
 }
 

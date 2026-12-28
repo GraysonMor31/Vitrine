@@ -35,8 +35,8 @@ and `cargo test` work as usual.
 - **Dock** along the bottom with your pinned items, magnified on hover.
 - **Island** at the top: a clock that opens into date, memory and battery.
 - **Taskbar** (off by default): replaces the Windows taskbar and the dock.
-- **Start menu**: pinned and installed apps, filtered as you type. Opens from
-  the taskbar.
+- **Start menu**: pinned apps, your own groups and everything installed,
+  filtered as you type. Opens from the taskbar.
 - Live blur, rounded glass, light/dark and accent color from Windows. Solid
   when Windows transparency effects are off.
 - Hides while something is full-screen.
@@ -55,6 +55,8 @@ Turn it on with **Use Vitrine taskbar** in the right-click menu, or
   Windows' own.
 - Click an app to open it, bring it forward or minimize it. Repeated clicks walk
   through its windows. Middle-click opens another window.
+- Right-click a running app and choose **Pin to taskbar**, or a pinned one and
+  choose **Unpin from taskbar**.
 - **No tray icons yet.** Turn the taskbar off when you need one.
 - It sets the Windows taskbar to auto-hide and hides it. Auto-hide applies to
   all monitors, so secondary taskbars will hide themselves too.
@@ -77,8 +79,9 @@ automatic hiding. Then restart Explorer or sign out.
 
 ## Start menu
 
-Click the grid button on the taskbar. It has a search box, your `pin` items in a
-grid, and every installed app (the list Windows' own "All apps" shows).
+Click the grid button on the taskbar. It has a search box, your pinned items in
+a grid, your groups as folders, and every installed app (the list Windows' own
+"All apps" shows).
 
 - Type to filter by name. Names that start with what you typed come first.
 - Click an app, or move with the arrow keys and press Enter. While searching,
@@ -88,6 +91,26 @@ grid, and every installed app (the list Windows' own "All apps" shows).
 
 The Windows key still opens Windows' own Start menu. The list is read when the
 menu first opens and re-read each time after that, so new installs show up.
+
+### Groups and pins
+
+Right-click an app for its menu:
+
+- **Pin to taskbar** or **Unpin from taskbar**. There is one list of pins, so
+  this also changes the menu's Pinned grid and the dock.
+- **Groups**, then **New group**: type a name and press Enter. The same submenu
+  adds the app to a group you already have, or takes it out of a ticked one.
+
+Click a folder to open it. Its heading, Backspace or Escape goes back.
+Right-click a folder to rename or delete it. Deleting a group, or removing its
+last app, uninstalls nothing. Grouped apps stay in "All apps" too.
+
+Both are plain lines in the settings, which you can also edit by hand:
+
+```text
+pin = %USERPROFILE%\Downloads
+group = Games | shell:AppsFolder\Valve.Steam
+```
 
 ## Design
 
@@ -126,8 +149,9 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
    - Budget risk: at roughly 35 to 40 bytes per file, a million files is about
      40 MB and three million is past 100 MB. With several large drives you may
      need to choose which to index, or keep part of the index on disk.
-3. **Start menu.** File results from the search index, pinning from the menu,
-   and possibly opening on the Win key, which needs a low-level keyboard hook.
+3. **Start menu.** File results from the search index, dragging to reorder pins
+   and groups, and possibly opening on the Win key, which needs a low-level
+   keyboard hook.
 4. **Island extras.** Media controls, volume, notifications.
 5. **Wallpaper and personalization.** `IDesktopWallpaper` for per-monitor
    pictures and slideshows, then accent and theme controls.
