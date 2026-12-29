@@ -1,5 +1,6 @@
-# Publishes a GitHub release for a version tag. To release version 0.2.0: set it
-# in Cargo.toml, merge that, then tag the commit v0.2.0 and push the tag.
+# Publishes a GitHub release for a version tag. To release version 1.2.0: set it
+# in Cargo.toml, merge that, then tag the commit v1.2.0 and push the tag. A tag
+# with a suffix, such as v1.0-beta1, is published as a pre-release.
 name: Release
 
 on:
@@ -38,7 +39,9 @@ jobs:
           it: choose **More info**, then **Run anyway**. To check the download,
           compare `Get-FileHash` with the `.sha256` file.
           NOTES
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          kind=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then kind=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${kind[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Vitrine ${GITHUB_REF_NAME#v}" \
             --notes-file notes.md \
