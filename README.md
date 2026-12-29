@@ -7,8 +7,7 @@ Fast local file search is still to come.
 ## Install
 
 Download `Vitrine-Setup-<version>.exe` from the
-[latest release](https://github.com/GraysonMor31/Vitrine/releases/latest) and run
-it. It needs Windows 11, installs for your account only and asks for no
+[releases page](https://github.com/GraysonMor31/Vitrine/releases) and run it. It needs Windows 11, installs for your account only and asks for no
 administrator rights. You can have it start Vitrine when you sign in.
 
 The installer is not code-signed, so Windows SmartScreen may warn about it:
@@ -58,7 +57,7 @@ It is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php), on Windows,
 after a release build made with `--target x86_64-pc-windows-msvc`:
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.1.0 installer\vitrine.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.0-beta1 installer\vitrine.iss
 ```
 
 The setup program lands in `dist\`.
@@ -71,10 +70,13 @@ release:
 
 1. Set the version in `Cargo.toml`, build once so that `Cargo.lock` follows, and
    merge both.
-2. Tag that commit `v` plus the version, such as `v0.2.0`, and push the tag.
+2. Tag that commit `v` plus the version, such as `v1.2.0`, and push the tag. A
+   patch number of zero may be left out: `1.0.0-beta1` can be tagged
+   `v1.0-beta1`.
 
 The release workflow runs the same tests, then attaches the installer and its
-checksum to a new GitHub release.
+checksum to a new GitHub release. A version with a suffix, such as `-beta1`, is
+marked as a pre-release.
 
 ## What it does
 

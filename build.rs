@@ -140,7 +140,8 @@ fn version_info(version: [u16; 4]) -> Vec<u8> {
         ("InternalName", "vitrine"),
         ("OriginalFilename", "vitrine.exe"),
         ("ProductName", "Vitrine"),
-        ("ProductVersion", &number),
+        // With any suffix, such as -beta1, which the numbers cannot carry.
+        ("ProductVersion", &env::var("CARGO_PKG_VERSION").expect("a version")),
     ]
     .into_iter()
     .map(|(key, value)| block(key, true, &wide(value), &[]))
