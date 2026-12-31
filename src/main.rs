@@ -16,6 +16,7 @@ mod edit;
 mod effect;
 mod feed;
 mod flyout;
+mod folder;
 mod focus;
 mod frames;
 mod glass;

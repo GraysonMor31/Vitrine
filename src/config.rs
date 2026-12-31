@@ -2,7 +2,7 @@
 //! No Windows calls.
 
 use crate::color::Rgb;
-use crate::layout::Align;
+use crate::layout::{self, Align, Order};
 
 pub const DEFAULT_TEXT: &str = "\
 # Vitrine settings. Change them in the settings window (right-click the taskbar
@@ -28,6 +28,8 @@ taskbar = false
 taskbar_size = 48
 # center, or left like classic Windows
 taskbar_align = center
+# the taskbar's pieces from left to right, or auto. Dragging one writes it.
+taskbar_order = auto
 # processor, graphics, memory and network figures on the taskbar or dock
 stats = true
 # what is playing, with buttons, on the taskbar or dock
@@ -42,7 +44,8 @@ weather_units = auto
 focus_minutes = 25
 break_minutes = 5
 # Start menu groups are lines of the form 'group = Name | app'. The Start menu
-# writes them: right-click an app there.
+# writes them: right-click an app there. 'pin = group:Name' puts one on the
+# taskbar, as right-clicking the group does.
 
 # One line per pinned item: a program, shortcut, folder or file.
 pin = %WINDIR%\\explorer.exe
@@ -103,6 +106,8 @@ pub enum Setting {
     Taskbar(bool),
     TaskbarSize(f32),
     TaskbarAlign(Align),
+    /// `None` is the usual order for the alignment.
+    TaskbarOrder(Option<Order>),
     Stats(bool),
     Media(bool),
     IslandTabs(bool),
@@ -128,6 +133,9 @@ impl Setting {
             Self::Taskbar(value) => ("taskbar", value.to_string()),
             Self::TaskbarSize(value) => ("taskbar_size", format!("{value:.0}")),
             Self::TaskbarAlign(value) => ("taskbar_align", value.name().to_string()),
+            Self::TaskbarOrder(value) => {
+                ("taskbar_order", value.map_or("auto".to_string(), layout::order_text))
+            }
             Self::Stats(value) => ("stats", value.to_string()),
             Self::Media(value) => ("media", value.to_string()),
             Self::IslandTabs(value) => ("island_tabs", value.to_string()),
@@ -151,6 +159,7 @@ impl Setting {
             Self::Taskbar(value) => config.taskbar = *value,
             Self::TaskbarSize(value) => config.taskbar_size = *value,
             Self::TaskbarAlign(value) => config.taskbar_align = *value,
+            Self::TaskbarOrder(value) => config.taskbar_order = *value,
             Self::Stats(value) => config.stats = *value,
             Self::Media(value) => config.media = *value,
             Self::IslandTabs(value) => config.island_tabs = *value,
@@ -178,6 +187,8 @@ pub struct Config {
     /// Its height at 96 DPI.
     pub taskbar_size: f32,
     pub taskbar_align: Align,
+    /// The order chosen for the taskbar's pieces.
+    pub taskbar_order: Option<Order>,
     /// Show the system figures, and what is playing.
     pub stats: bool,
     pub media: bool,
@@ -208,6 +219,7 @@ impl Default for Config {
             taskbar: false,
             taskbar_size: 48.0,
             taskbar_align: Align::Center,
+            taskbar_order: None,
             stats: true,
             media: true,
             island_tabs: true,
@@ -231,6 +243,19 @@ pub fn split_group(value: &str) -> Option<(&str, &str)> {
     let (name, path) = value.split_once('|')?;
     let (name, path) = (name.trim(), unquoted(path));
     (!name.is_empty() && !path.is_empty()).then_some((name, path))
+}
+
+/// What a `pin` value of a whole group starts with. No path does.
+const GROUP_PIN: &str = "group:";
+
+/// The group a pin stands for, if it is not a path.
+pub fn group_pin(pin: &str) -> Option<&str> {
+    pin.strip_prefix(GROUP_PIN).map(str::trim).filter(|name| !name.is_empty())
+}
+
+/// The `pin` value for the group of this name.
+pub fn pin_of_group(name: &str) -> String {
+    format!("{GROUP_PIN}{name}")
 }
 
 /// Members gathered by group, groups in the order they first appear.
@@ -282,6 +307,7 @@ pub fn parse(text: &str) -> Config {
                     _ => Align::Center,
                 }
             }
+            "taskbar_order" => config.taskbar_order = layout::parse_order(value),
             "stats" => config.stats = value == "true",
             "media" => config.media = value == "true",
             "island_tabs" => config.island_tabs = value == "true",
@@ -535,6 +561,16 @@ mod tests {
             reorder_lines(groups, "group", rank),
             "group = B | 2\ngroup = A | 1\ngroup = A | 3\n"
         );
+    }
+
+    #[test]
+    fn a_pin_may_stand_for_a_group() {
+        assert_eq!(group_pin(&pin_of_group("Dev tools")), Some("Dev tools"));
+        assert_eq!(group_pin("group:"), None);
+        assert_eq!(group_pin("C:\\group:x"), None);
+        let text = set_value(DEFAULT_TEXT, "taskbar_order", "system, apps, media, stats");
+        assert!(parse(&text).taskbar_order.is_some());
+        assert_eq!(parse(DEFAULT_TEXT).taskbar_order, None);
     }
 
     #[test]

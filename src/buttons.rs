@@ -43,6 +43,8 @@ pub struct Pin {
     pub path: String,
     /// The program an installed app's shortcut starts, to claim its windows.
     pub exe: Option<String>,
+    /// The apps of a pinned group. Empty for any other pin.
+    pub members: Vec<Pin>,
 }
 
 impl Pin {
@@ -63,6 +65,8 @@ pub struct Button {
     pub pin: Option<String>,
     /// The application id of an unpinned button's window.
     pub app_id: Option<String>,
+    /// The apps of a pinned group, whose button holds all their windows.
+    pub members: Vec<Pin>,
 }
 
 /// Windows 11 turned Notepad, Paint and others into packaged apps: the program
@@ -85,6 +89,7 @@ pub fn arrange(pins: &[Pin], open: &[OpenWindow], previous: &[String]) -> Vec<Bu
             windows: Vec::new(),
             pin: Some(pin.path.clone()),
             app_id: None,
+            members: pin.members.clone(),
         })
         .collect();
     let pinned = buttons.len();
@@ -115,6 +120,7 @@ pub fn arrange(pins: &[Pin], open: &[OpenWindow], previous: &[String]) -> Vec<Bu
                 windows: vec![window.id],
                 pin: None,
                 app_id: window.app_id.clone(),
+                members: Vec::new(),
             }),
         }
     }
@@ -123,6 +129,12 @@ pub fn arrange(pins: &[Pin], open: &[OpenWindow], previous: &[String]) -> Vec<Bu
     buttons[pinned..].sort_by_key(|b| {
         previous.iter().position(|key| *key == b.key).unwrap_or(usize::MAX)
     });
+    // A group's members find their windows as pins of their own would.
+    for button in buttons[..pinned].iter_mut().filter(|b| !b.members.is_empty()) {
+        let held = arrange(&button.members, open, &[]);
+        let held = held.into_iter().take(button.members.len());
+        button.windows = held.flat_map(|member| member.windows).collect();
+    }
     buttons
 }
 
@@ -155,7 +167,7 @@ mod tests {
     }
 
     fn pin(path: &str) -> Pin {
-        Pin { path: path.to_string(), exe: None }
+        Pin { path: path.to_string(), exe: None, members: Vec::new() }
     }
 
     #[test]
@@ -210,6 +222,17 @@ mod tests {
         assert_eq!(buttons.len(), 2);
         assert_eq!(buttons[0].windows, vec![1, 3]);
         assert_eq!(buttons[0].launch, "shell:AppsFolder\\Calc!App");
+    }
+
+    #[test]
+    fn a_group_holds_the_windows_of_its_members() {
+        let group = Pin { members: vec![pin("C:\\a.exe"), pin("C:\\b.exe")], ..pin("group:Work") };
+        let open = [window(1, "C:\\b.exe"), window(2, "C:\\c.exe")];
+        let buttons = arrange(&[group], &open, &[]);
+        assert_eq!(buttons[0].windows, vec![1]);
+        // The running app keeps a button of its own, to switch by.
+        let windows: Vec<_> = buttons[1..].iter().map(|b| b.windows.clone()).collect();
+        assert_eq!(windows, vec![vec![1], vec![2]]);
     }
 
     #[test]

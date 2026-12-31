@@ -25,6 +25,7 @@ use crate::dialog::{self, Pick};
 use crate::dock::{self, Dock};
 use crate::feed::{Feed, FEED_MESSAGE};
 use crate::flyout;
+use crate::folder::{self, Folder};
 use crate::glass::Renderer;
 use crate::island::{Island, CLOCK_TIMER};
 use crate::media;
@@ -34,7 +35,7 @@ use crate::quick::{self, Quick};
 use crate::settings::{self, Request, Settings};
 use crate::update;
 use crate::start::{self, Change, Naming, Reply, StartMenu, Subject};
-use crate::taskbar::{Taskbar, APPBAR_MESSAGE, POLL_TIMER};
+use crate::taskbar::{Moved, Taskbar, APPBAR_MESSAGE, POLL_TIMER};
 use crate::theme::{self, Theme};
 use crate::tools;
 use crate::tray;
@@ -55,6 +56,8 @@ struct App {
     /// The panels behind the taskbar's caret and its network and sound symbols.
     overflow: Overflow,
     quick: Quick,
+    /// The one a pinned group opens.
+    folder: Folder,
     /// The figures and what is playing, read in the background.
     feed: Feed,
     /// Everything is hidden while something is full-screen. Two sources report
@@ -76,6 +79,7 @@ thread_local! {
     static ISLAND_WINDOW: Cell<isize> = const { Cell::new(0) };
     static OVERFLOW_WINDOW: Cell<isize> = const { Cell::new(0) };
     static QUICK_WINDOW: Cell<isize> = const { Cell::new(0) };
+    static FOLDER_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
 pub fn data_dir() -> PathBuf {
@@ -191,7 +195,15 @@ fn add_to_group(name: &str, path: &str) {
 
 /// Takes `app` out of one group.
 fn remove_from_group(name: &str, app: &search::App) {
-    edit_settings(|text| group_without(text, name, app));
+    edit_settings(|text| {
+        let text = group_without(text, name, app);
+        // With nothing left in it, the group is gone and so is its pin.
+        if config::gather(&config::parse(&text).groups).iter().any(|(known, _)| known == name) {
+            text
+        } else {
+            pin_renamed(&text, name, None)
+        }
+    });
 }
 
 fn group_without(text: &str, name: &str, app: &search::App) -> String {
@@ -203,9 +215,27 @@ fn group_without(text: &str, name: &str, app: &search::App) -> String {
     })
 }
 
-/// Renames a group, or with no new name deletes it.
+/// Renames a group, or with no new name deletes it. Its pin goes with it.
 fn rename_group(name: &str, to: Option<&str>) {
-    edit_settings(|text| group_renamed(text, name, to));
+    edit_settings(|text| pin_renamed(&group_renamed(text, name, to), name, to));
+}
+
+/// Moves the taskbar's pin of the group `name` to its new name, or takes it
+/// away. Joining a group that is pinned already leaves one pin.
+fn pin_renamed(text: &str, name: &str, to: Option<&str>) -> String {
+    let old = config::pin_of_group(name);
+    let new = to.map(config::pin_of_group);
+    let taken = |new: &str| {
+        config::parse(text).pins.iter().any(|pin| pin == new && new != old.as_str())
+    };
+    let new = new.filter(|new| !taken(new));
+    config::edit_lines(text, "pin", |value| {
+        if value == old {
+            new.clone()
+        } else {
+            Some(value.to_string())
+        }
+    })
 }
 
 fn group_renamed(text: &str, name: &str, to: Option<&str>) -> String {
@@ -251,26 +281,40 @@ impl App {
 
     fn close_flyouts(&mut self) -> Result<()> {
         self.overflow.close()?;
+        self.folder.close()?;
         self.quick.close()
     }
 
-    /// The caret or the symbols were clicked: opens their panel, or closes it.
+    /// The caret, the symbols or a group was clicked: opens its panel, or
+    /// closes it.
     fn toggle_flyout(&mut self, click: Click) -> Result<()> {
         let centre = self.taskbar.above(click);
-        let Self { renderer, theme, start, overflow, quick, .. } = self;
+        let group = match click {
+            Click::Group(at) => self.taskbar.group(at),
+            _ => None,
+        };
+        let Self { renderer, theme, start, overflow, quick, folder, .. } = self;
         let open = match click {
             Click::Tray => overflow.fly.open,
+            // Another group's button moves the panel to it.
+            Click::Group(_) => {
+                folder.fly.open && group.as_ref().is_some_and(|(name, _)| *name == folder.name)
+            }
             _ => quick.fly.open,
         };
         if open {
             overflow.dismiss()?;
+            folder.dismiss()?;
             return quick.dismiss();
         }
         start.close()?;
         overflow.close()?;
+        folder.close()?;
         quick.close()?;
-        match click {
-            Click::Tray => overflow.open(centre, renderer, theme),
+        match (click, group) {
+            (Click::Tray, _) => overflow.open(centre, renderer, theme),
+            (_, Some((name, entries))) => folder.open(centre, name, entries, renderer, theme),
+            (Click::Group(_), None) => Ok(()),
             _ => quick.open(centre, renderer, theme),
         }
     }
@@ -335,6 +379,8 @@ impl App {
             self.dock.configure(&self.config, &self.theme)?;
             self.dock.render(&self.renderer, &self.theme)?;
         }
+        // What it lists may have changed.
+        self.folder.close()?;
         self.start.update(&self.config, &self.renderer, &self.theme)?;
         self.settings.set_pins(&self.config);
         self.settings.render(&self.config, &self.theme, &self.renderer)
@@ -398,28 +444,40 @@ impl App {
         let (x, y) = win::pointer(lparam);
         // A release or lost capture that ends a drag is dealt with here.
         let dragged = match message {
-            WM_LBUTTONUP if on_dock => self.dock.release().map(Some),
+            WM_LBUTTONUP if on_dock => self.dock.release().map(|order| Some(Moved::Pins(order))),
             WM_LBUTTONUP if on_bar => self.taskbar.release().map(Some),
             WM_CAPTURECHANGED if on_dock => self.dock.cancel_drag().then_some(None),
             WM_CAPTURECHANGED if on_bar => self.taskbar.cancel_drag().then_some(None),
             _ => None,
         };
-        if let Some(order) = dragged {
-            if let Some(order) = order {
-                reorder_pins(&order);
+        if let Some(moved) = dragged {
+            match moved {
+                Some(Moved::Pins(order)) => reorder_pins(&order),
+                // The bar shows it already: nothing else is to be read again,
+                // which would hold up the glide.
+                Some(Moved::Pieces(order)) => {
+                    let (key, value) = Setting::TaskbarOrder(Some(order)).line();
+                    edit_settings(|text| config::set_value(text, key, &value));
+                    self.config.taskbar_order = Some(order);
+                    return Ok(());
+                }
+                None => {}
             }
-            // Reads the pins back, which undoes an abandoned drag.
+            // Reads the settings back, which undoes an abandoned drag.
             return self.apply_lists();
         }
         if on_bar && message == WM_LBUTTONUP {
             return match self.taskbar.click(x, y) {
-                click @ (Click::Tray | Click::Quick) => self.toggle_flyout(click),
+                click @ (Click::Tray | Click::Quick | Click::Group(_)) => {
+                    self.toggle_flyout(click)
+                }
                 Click::Start => {
                     self.close_flyouts()?;
                     if self.start.open {
                         self.start.dismiss()
                     } else {
-                        self.start.open(&self.config, &self.theme, &self.renderer)
+                        let over = self.taskbar.start_piece();
+                        self.start.open(over, &self.config, &self.theme, &self.renderer)
                     }
                 }
                 click => {
@@ -444,7 +502,8 @@ impl App {
                 start.close()?;
             }
             WM_MBUTTONUP if on_bar => {
-                if let Some(button) = taskbar.button_at(x, y) {
+                let button = taskbar.button_at(x, y).filter(|b| b.members.is_empty());
+                if let Some(button) = button {
                     dock::open(&button.launch);
                     start.close()?;
                 }
@@ -474,7 +533,7 @@ impl App {
 
     /// Typing, pointing and clicking in the island.
     fn island_input(&mut self, message: u32, wparam: usize, lparam: LPARAM) -> Result<()> {
-        let Self { renderer, theme, island, start, feed, overflow, quick, .. } = self;
+        let Self { renderer, theme, island, start, feed, overflow, quick, folder, .. } = self;
         let (x, y) = win::pointer(lparam);
         let save = match message {
             WM_KEYDOWN => {
@@ -497,6 +556,7 @@ impl App {
                 // As for a click on any other panel.
                 start.close()?;
                 overflow.close()?;
+                folder.close()?;
                 quick.close()?;
                 save
             }
@@ -571,6 +631,8 @@ impl App {
             self.island.timer(id, &self.renderer, &self.theme)
         } else if hwnd == self.taskbar.glass.hwnd && id == POLL_TIMER {
             self.taskbar.update(&self.renderer, &self.theme)
+        } else if hwnd == self.taskbar.glass.hwnd {
+            self.taskbar.timer(id, &self.renderer, &self.theme)
         } else {
             self.dock.timer(id, &self.renderer, &self.theme)
         }
@@ -599,6 +661,8 @@ pub fn start() -> Result<()> {
     SETTINGS_WINDOW.set(settings.glass.hwnd.0 as isize);
     let overflow = Overflow::new(&renderer)?;
     OVERFLOW_WINDOW.set(overflow.fly.glass.hwnd.0 as isize);
+    let folder = Folder::new(&renderer)?;
+    FOLDER_WINDOW.set(folder.fly.glass.hwnd.0 as isize);
     let quick = Quick::new(&renderer)?;
     QUICK_WINDOW.set(quick.fly.glass.hwnd.0 as isize);
     let feed = Feed::start(island.glass.hwnd);
@@ -612,6 +676,7 @@ pub fn start() -> Result<()> {
         start,
         settings,
         overflow,
+        folder,
         quick,
         feed,
         fullscreen_polled: false,
@@ -643,7 +708,7 @@ fn widget_clicked(click: Click, feed: &Feed) {
             }
         }
         Click::Stats => dock::open("taskmgr.exe"),
-        Click::Done | Click::Start | Click::Tray | Click::Quick => {}
+        Click::Done | Click::Start | Click::Tray | Click::Quick | Click::Group(_) => {}
     }
 }
 
@@ -730,24 +795,29 @@ fn end_task(processes: Vec<u32>) {
 /// The panels' right-click menu. No borrow is held while it shows.
 fn panel_menu(owner: HWND, lparam: LPARAM) {
     let (x, y) = win::pointer(lparam);
-    let Some((taskbar, button)) = with(|app| {
+    let Some((taskbar, button, moved)) = with(|app| {
         let on_bar = owner == app.taskbar.glass.hwnd;
         let button = on_bar.then(|| app.taskbar.button_at(x, y)).flatten();
-        Ok((app.taskbar.active, button))
+        let moved = on_bar && app.config.taskbar_order.is_some();
+        Ok((app.taskbar.active, button, moved))
     }) else {
         return;
     };
+    // A group's button stands for several apps, so only its pin is offered.
+    let group = button.as_ref().is_some_and(|button| !button.members.is_empty());
 
     let mut items = Vec::new();
     // What to pin for a running app: its Start menu entry, which survives
     // updates, else the program.
     let mut pinnable = None;
-    let processes = button.as_ref().map_or_else(Vec::new, |button| {
+    let processes = button.as_ref().filter(|_| !group).map_or_else(Vec::new, |button| {
         windows_list::processes(&button.windows, button.app_id.as_deref())
     });
     // An app's menu is about that app; Vitrine's own is on the rest of the bar.
     if let Some(button) = &button {
-        items.push(MenuItem::entry(menu::NEW_WINDOW, "New window"));
+        if !group {
+            items.push(MenuItem::entry(menu::NEW_WINDOW, "New window"));
+        }
         if button.pin.is_some() {
             items.push(MenuItem::entry(menu::UNPIN, "Unpin from taskbar"));
         } else {
@@ -757,10 +827,11 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
                 items.push(MenuItem::entry(menu::PIN, "Pin to taskbar"));
             }
         }
-        if !button.windows.is_empty() || !processes.is_empty() {
+        let closable = !group && !button.windows.is_empty();
+        if closable || !processes.is_empty() {
             items.push(MenuItem::Separator);
         }
-        if !button.windows.is_empty() {
+        if closable {
             items.push(MenuItem::entry(menu::CLOSE_WINDOWS, "Close all windows"));
         }
         if !processes.is_empty() {
@@ -770,9 +841,11 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
         items.extend([
             MenuItem::checked(menu::TASKBAR, "Use Vitrine taskbar", taskbar),
             MenuItem::entry(menu::SETTINGS, "Settings"),
-            MenuItem::Separator,
-            MenuItem::entry(menu::QUIT, "Quit Vitrine"),
         ]);
+        if moved {
+            items.push(MenuItem::entry(menu::RESET_ORDER, "Reset section order"));
+        }
+        items.extend([MenuItem::Separator, MenuItem::entry(menu::QUIT, "Quit Vitrine")]);
     }
 
     match popup(owner, &items) {
@@ -808,6 +881,9 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
         }
         menu::SETTINGS => {
             with(|app| app.open_settings());
+        }
+        menu::RESET_ORDER => {
+            with(|app| app.save(&[Setting::TaskbarOrder(None)]));
         }
         menu::QUIT => unsafe { PostQuitMessage(0) },
         _ => {}
@@ -848,11 +924,26 @@ fn start_menu(owner: HWND, lparam: LPARAM) {
 
     match subject {
         Subject::Group(name) => {
+            let pin = config::pin_of_group(&name);
             let items = [
+                if pins.contains(&pin) {
+                    MenuItem::entry(menu::UNPIN, "Unpin from taskbar")
+                } else {
+                    MenuItem::entry(menu::PIN, "Pin to taskbar")
+                },
+                MenuItem::Separator,
                 MenuItem::entry(menu::RENAME_GROUP, "Rename group"),
                 MenuItem::entry(menu::DELETE_GROUP, "Delete group"),
             ];
             match popup(owner, &items) {
+                menu::PIN => {
+                    add_pin(&pin);
+                    with(|app| app.apply_lists());
+                }
+                menu::UNPIN => {
+                    remove_pins(&[pin]);
+                    with(|app| app.apply_lists());
+                }
                 menu::RENAME_GROUP => {
                     with(|app| {
                         let naming = Naming::Rename(name);
@@ -1225,6 +1316,8 @@ fn flyout_focus(hwnd: HWND, message: u32, wparam: usize) -> Option<bool> {
                 if unsafe { GetForegroundWindow() } != hwnd {
                     if hwnd == app.overflow.fly.glass.hwnd {
                         app.overflow.close()?;
+                    } else if hwnd == app.folder.fly.glass.hwnd {
+                        app.folder.close()?;
                     } else {
                         app.quick.close()?;
                     }
@@ -1262,6 +1355,43 @@ fn overflow_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> 
         // Alt+F4 must not destroy the window.
         WM_CLOSE => {
             with(|app| app.overflow.dismiss());
+        }
+        _ => return flyout_focus(hwnd, message, wparam),
+    }
+    Some(true)
+}
+
+/// Messages for the panel of a pinned group.
+fn folder_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<bool> {
+    let (x, y) = win::pointer(lparam);
+    match message {
+        WM_MOUSEMOVE => {
+            with(|app| app.folder.pointer_moved(x, y, &app.renderer, &app.theme));
+        }
+        WM_MOUSELEAVE => {
+            with(|app| app.folder.pointer_left(&app.renderer, &app.theme));
+        }
+        // No right-click menu of the panels' here.
+        WM_LBUTTONDOWN | WM_RBUTTONUP => {}
+        WM_LBUTTONUP => {
+            // Acted on with nothing borrowed, as both can pump messages, and
+            // while the panel still has the foreground to pass on.
+            let pick = with(|app| Ok(app.folder.pick(x, y))).flatten();
+            if let Some(pick) = pick {
+                let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+                match pick {
+                    folder::Pick::Open(path) => dock::open(&path),
+                    folder::Pick::Show(window) => windows_list::activate(window),
+                }
+                with(|app| app.folder.close());
+            }
+        }
+        WM_KEYDOWN if wparam == usize::from(VK_ESCAPE.0) => {
+            with(|app| app.folder.dismiss());
+        }
+        // Alt+F4 must not destroy the window.
+        WM_CLOSE => {
+            with(|app| app.folder.dismiss());
         }
         _ => return flyout_focus(hwnd, message, wparam),
     }
@@ -1348,6 +1478,11 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     }
     if hwnd.0 as isize == OVERFLOW_WINDOW.get() {
         if let Some(handled) = overflow_message(hwnd, message, wparam, lparam) {
+            return handled;
+        }
+    }
+    if hwnd.0 as isize == FOLDER_WINDOW.get() {
+        if let Some(handled) = folder_message(hwnd, message, wparam, lparam) {
             return handled;
         }
     }
@@ -1451,6 +1586,20 @@ mod tests {
             "pin = a\ngroup = Tools | 1\ngroup = B | 2\ngroup = Tools | 3\n"
         );
         assert_eq!(group_renamed(text, "A", None), "pin = a\ngroup = B | 2\n");
+    }
+
+    #[test]
+    fn a_groups_pin_follows_its_name() {
+        let text = "pin = a\npin = group:A\ngroup = A | 1\n";
+        assert_eq!(
+            pin_renamed(text, "A", Some("Tools")),
+            "pin = a\npin = group:Tools\ngroup = A | 1\n"
+        );
+        assert_eq!(pin_renamed(text, "A", None), "pin = a\ngroup = A | 1\n");
+        // Keeping its own name keeps it, and joining a pinned group leaves one.
+        assert_eq!(pin_renamed(text, "A", Some("A")), text);
+        let both = "pin = group:A\npin = group:B\n";
+        assert_eq!(pin_renamed(both, "A", Some("B")), "pin = group:B\n");
     }
 
     #[test]

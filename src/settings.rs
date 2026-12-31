@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::Vector2;
 
 use crate::color::Rgb;
-use crate::config::{expand_env, Config, Setting, ThemeChoice};
+use crate::config::{self, expand_env, Config, Setting, ThemeChoice};
 use crate::draw::{fade, fill, font, single_line, text};
 use crate::glass::{draw_glass, draw_rim, Bounds, Glass, Renderer};
 use crate::layout::Align;
@@ -204,7 +204,7 @@ enum Widget {
     Custom { selected: bool },
     Slider { label: &'static str, value: String, fraction: f32 },
     ColorTrack { slider: Slider, fraction: f32 },
-    Pin { name: String, path: String, missing: bool },
+    Pin { name: String, path: String, icon: String, missing: bool },
     Preview { path: String, current: bool },
 }
 
@@ -219,6 +219,8 @@ struct Control {
 struct PinRow {
     name: String,
     path: String,
+    /// What its picture is taken from.
+    icon: String,
     missing: bool,
 }
 
@@ -416,13 +418,26 @@ impl Settings {
     }
 
     pub fn set_pins(&mut self, config: &Config) {
+        let expand = |raw: &str| expand_env(raw, |name| std::env::var(name).ok());
+        let groups = config::gather(&config.groups);
         self.pins = config
             .pins
             .iter()
             .map(|raw| {
-                let path = expand_env(raw, |name| std::env::var(name).ok());
+                if let Some(name) = config::group_pin(raw) {
+                    // Pictured by its first app.
+                    let held = groups.iter().find(|(known, _)| known == name);
+                    let icon = held.and_then(|(_, paths)| paths.first()).map(|p| expand(p));
+                    return PinRow {
+                        name: name.to_string(),
+                        path: "Start menu group".to_string(),
+                        missing: icon.is_none(),
+                        icon: icon.unwrap_or_default(),
+                    };
+                }
+                let path = expand(raw);
                 let missing = !apps::exists(&path);
-                PinRow { name: apps::label(&path), path, missing }
+                PinRow { name: apps::label(&path), icon: path.clone(), path, missing }
             })
             .collect();
     }
@@ -549,6 +564,7 @@ impl Settings {
         let size = config.taskbar_size;
         let fraction = (size - 36.0) / 36.0;
         page.slider("Taskbar size", format!("{size:.0}"), fraction, Slider::TaskbarSize);
+        page.note("Drag a piece of the taskbar to move it. Right-click the bar to reset.");
         page.heading("Widgets");
         page.note("These also show on the dock, and the player in the island.");
         page.row(
@@ -593,6 +609,7 @@ impl Settings {
             let widget = Widget::Pin {
                 name: pin.name.clone(),
                 path: pin.path.clone(),
+                icon: pin.icon.clone(),
                 missing: pin.missing,
             };
             page.put(Bounds { x, y, w: width - 120.0, h: 44.0 }, widget, None);
@@ -1297,7 +1314,7 @@ impl Paint<'_> {
                 let now = Rgb::from_hsv(hue, saturation, value);
                 self.circle(x, y, 6.0 * s, theme::color(now))
             }
-            Widget::Pin { name, path, missing } => {
+            Widget::Pin { name, path, icon: source, missing } => {
                 fill(target, area, 8.0 * s, fade(theme.hover, 0.6))?;
                 let spot = Bounds {
                     x: area.x + 10.0 * s,
@@ -1305,9 +1322,9 @@ impl Paint<'_> {
                     w: 24.0 * s,
                     h: 24.0 * s,
                 };
-                let icon = cache.entry(path.clone()).or_insert_with(|| {
+                let icon = cache.entry(source.clone()).or_insert_with(|| {
                     let size = spot.w.ceil() as i32;
-                    icons::load(target, &self.renderer.wic, path, size).ok()
+                    icons::load(target, &self.renderer.wic, source, size).ok()
                 });
                 match icon {
                     Some(bitmap) => unsafe {
@@ -1565,7 +1582,12 @@ mod tests {
         let (mut settings, config) = (window(), Config::default());
         settings.page = Page::Pins;
         settings.pins = ["a", "b"]
-            .map(|name| PinRow { name: name.into(), path: name.into(), missing: false })
+            .map(|name| PinRow {
+                name: name.into(),
+                path: name.into(),
+                icon: name.into(),
+                missing: false,
+            })
             .into();
         let controls = settings.controls(&config);
         let arrows = |arrow: &str| {
@@ -1699,7 +1721,7 @@ mod tests {
         settings.pins = ["Explorer", "Notepad"]
             .map(|name| {
                 let path = format!("C:\\Windows\\{name}.exe");
-                PinRow { name: name.into(), path, missing: false }
+                PinRow { name: name.into(), icon: path.clone(), path, missing: false }
             })
             .into();
         settings.wallpaper.monitors = vec!["left".into(), "right".into()];
@@ -1725,7 +1747,9 @@ mod tests {
         // Painted, but never shown.
         settings.open = true;
         let config = Config::default();
-        settings.pins = vec![PinRow { name: "gone".into(), path: "gone".into(), missing: true }];
+        let gone = || "gone".to_string();
+        settings.pins =
+            vec![PinRow { name: gone(), path: gone(), icon: gone(), missing: true }];
         let picture = folder.file("a.bmp", testing::bmp(16, 9));
         let state = wallpaper::State { current: vec![picture.clone()], ..Default::default() };
         settings.set_wallpaper(folder.path().to_string_lossy().into(), vec![picture], state);

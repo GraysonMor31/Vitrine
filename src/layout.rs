@@ -45,6 +45,58 @@ impl Align {
     }
 }
 
+/// A piece of the taskbar that can be moved among the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Section {
+    /// The media player.
+    Media,
+    /// The system figures.
+    Stats,
+    /// Start and the apps.
+    Apps,
+    /// The caret, the network and sound symbols and the clock.
+    System,
+}
+
+/// The pieces, from left to right.
+pub type Order = [Section; 4];
+
+impl Section {
+    /// As written in the settings.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Stats => "stats",
+            Self::Apps => "apps",
+            Self::System => "system",
+        }
+    }
+}
+
+/// The order until one is chosen: the player and the figures take the left when
+/// the apps are centred, and sit beside the system items when they are not.
+pub fn usual_order(align: Align) -> Order {
+    use Section::{Apps, Media, Stats, System};
+    match align {
+        Align::Center => [Media, Stats, Apps, System],
+        Align::Left => [Apps, Media, Stats, System],
+    }
+}
+
+/// As written in the settings.
+pub fn order_text(order: Order) -> String {
+    order.map(Section::name).join(", ")
+}
+
+/// Every piece once, or nothing.
+pub fn parse_order(text: &str) -> Option<Order> {
+    let all = usual_order(Align::Center);
+    let named = |name: &str| all.into_iter().find(|section| section.name() == name.trim());
+    let order: Vec<Section> = text.split(',').map(named).collect::<Option<_>>()?;
+    let order = Order::try_from(order).ok()?;
+    all.iter().all(|section| order.contains(section)).then_some(order)
+}
+
 #[derive(Debug)]
 pub struct BarLayout {
     pub start: Bounds,
@@ -57,21 +109,24 @@ pub struct BarLayout {
     pub clock: Bounds,
     /// The pieces of glass the items sit on, with the desktop between them.
     pub panels: Vec<Bounds>,
+    /// Which section each of those is, from left to right.
+    pub sections: Vec<Section>,
 }
 
 impl BarLayout {
-    /// Each kind of thing has its own piece of glass. Start and the apps sit
-    /// together, in the middle or at the left, and system items at the right.
-    /// The player and the figures take the left when the apps are centred, and
-    /// sit beside the system items when they are not. App buttons narrow when
-    /// there are too many to fit. `widgets` are the widths asked for by the
-    /// player and the figures, 0 for none; a narrow bar does without them.
+    /// Each kind of thing has its own piece of glass, in the order given. Those
+    /// before the apps gather at the left and those after them at the right.
+    /// The apps sit in the middle of the bar, or straight after what is before
+    /// them. App buttons narrow when there are too many to fit. `widgets` are
+    /// the widths asked for by the player and the figures, 0 for none; a narrow
+    /// bar does without them.
     pub fn new(
         width: f32,
         height: f32,
         count: usize,
         scale: f32,
         align: Align,
+        order: Order,
         widgets: [f32; 2],
     ) -> Self {
         let pad = 4.0 * scale;
@@ -80,20 +135,18 @@ impl BarLayout {
         let split = 8.0 * scale;
         let side = height - pad * 2.0;
         let item = |x: f32, w: f32| Bounds { x, y: pad, w, h: side };
-        let piece = |from: f32, to: f32| Bounds { x: from, y: 0.0, w: to - from, h: height };
+        let piece = |from: f32, w: f32| Bounds { x: from, y: 0.0, w, h: height };
 
-        let clock = item(width - pad - 100.0 * scale, 100.0 * scale);
         // Wide enough for the network and sound symbols side by side.
         let wide = side * 1.6;
-        let quick = item(clock.x - gap - wide, wide);
         let narrow = side * 0.7;
-        let tray = item(quick.x - gap - narrow, narrow);
-        let system = piece(tray.x - pad, width);
+        let clock_width = 100.0 * scale;
+        let system_width = pad * 2.0 + narrow + gap + wide + gap + clock_width;
 
         // Leaves the apps room for at least a handful. The figures get theirs
         // first, then the player.
         let least = pad * 2.0 + side * 8.0;
-        let mut spare = system.x - split - least;
+        let mut spare = width - system_width - split - least;
         let mut fits = |wanted: f32| {
             let needs = wanted + pad * 2.0 + split;
             let fits = wanted > 0.0 && needs <= spare;
@@ -104,39 +157,32 @@ impl BarLayout {
         };
         let figures = fits(widgets[1]);
         let player = fits(widgets[0]);
+        let width_of = |section| match section {
+            Section::Media => player.map(|wanted| wanted + pad * 2.0),
+            Section::Stats => figures.map(|wanted| wanted + pad * 2.0),
+            Section::System => Some(system_width),
+            // Settled by the room the others leave.
+            Section::Apps => Some(0.0),
+        };
 
+        let present: Vec<(Section, f32)> = order
+            .into_iter()
+            .filter_map(|section| width_of(section).map(|w| (section, w)))
+            .collect();
+        let middle = present.iter().position(|&(section, _)| section == Section::Apps);
+        let (before, after) = present.split_at(middle.unwrap_or(0));
+        let mut spots = Vec::new();
         // Where the apps' piece may start and end.
-        let (mut from, mut to) = (0.0, system.x - split);
-        let mut panels = Vec::new();
-        let mut widget = |x: f32, wanted: f32| {
-            panels.push(piece(x, x + wanted + pad * 2.0));
-            item(x + pad, wanted)
-        };
-        let (media, stats) = match align {
-            // Reading from the left: the player, then the figures.
-            Align::Center => {
-                let mut place = |wanted: Option<f32>| {
-                    wanted.map(|wanted| {
-                        let spot = widget(from, wanted);
-                        from += wanted + pad * 2.0 + split;
-                        spot
-                    })
-                };
-                (place(player), place(figures))
-            }
-            // The same order, ending at the system items.
-            Align::Left => {
-                let mut place = |wanted: Option<f32>| {
-                    wanted.map(|wanted| {
-                        let x = to - wanted - pad * 2.0;
-                        to = x - split;
-                        widget(x, wanted)
-                    })
-                };
-                let stats = place(figures);
-                (place(player), stats)
-            }
-        };
+        let mut from = 0.0;
+        for &(section, w) in before {
+            spots.push((section, piece(from, w)));
+            from += w + split;
+        }
+        let mut to = width;
+        for &(section, w) in after.iter().skip(1).rev() {
+            spots.push((section, piece(to - w, w)));
+            to -= w + split;
+        }
 
         let room = (to - from - pad * 2.0).max(0.0);
         let n = count as f32;
@@ -146,15 +192,81 @@ impl BarLayout {
         let total = side + n * step;
         let left = match align {
             Align::Center => ((width - total) / 2.0).min(to - pad - total).max(from + pad),
-            Align::Left => pad,
+            Align::Left => from + pad,
         };
-
         let apps = (0..count)
             .map(|i| item(left + side + spacing + i as f32 * step, step - spacing))
             .collect();
-        panels.push(piece(left - pad, left + total + pad));
-        panels.push(system);
-        Self { start: item(left, side), apps, media, stats, tray, quick, clock, panels }
+        spots.push((Section::Apps, piece(left - pad, total + pad * 2.0)));
+        spots.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        let (sections, panels): (Vec<Section>, Vec<Bounds>) = spots.into_iter().unzip();
+
+        let found = |wanted: Section| {
+            sections.iter().position(|&section| section == wanted).map(|at| panels[at])
+        };
+        let widget = |section, wanted: Option<f32>| {
+            found(section).zip(wanted).map(|(spot, wanted)| item(spot.x + pad, wanted))
+        };
+        let media = widget(Section::Media, player);
+        let stats = widget(Section::Stats, figures);
+        // There is always a piece for the system items.
+        let system = found(Section::System).unwrap_or_default();
+        let tray = item(system.x + pad, narrow);
+        let quick = item(tray.x + narrow + gap, wide);
+        let clock = item(quick.x + wide + gap, clock_width);
+
+        let start = item(left, side);
+        Self { start, apps, media, stats, tray, quick, clock, panels, sections }
+    }
+
+    /// The piece of glass of `section`, if it is on the bar.
+    pub fn section(&self, section: Section) -> Option<Bounds> {
+        let at = self.sections.iter().position(|&known| known == section)?;
+        self.panels.get(at).copied()
+    }
+
+    /// Puts `section` and what is on it `by` pixels to the right, for drawing
+    /// it on its way somewhere.
+    pub fn slide(&mut self, section: Section, by: f32) {
+        let shift = |area: &mut Bounds| area.x += by;
+        if let Some(at) = self.sections.iter().position(|&known| known == section) {
+            self.panels.get_mut(at).into_iter().for_each(shift);
+        }
+        match section {
+            Section::Media => self.media.iter_mut().for_each(shift),
+            Section::Stats => self.stats.iter_mut().for_each(shift),
+            Section::Apps => std::iter::once(&mut self.start).chain(&mut self.apps).for_each(shift),
+            Section::System => {
+                [&mut self.tray, &mut self.quick, &mut self.clock].into_iter().for_each(shift);
+            }
+        }
+    }
+
+    pub fn section_at(&self, x: f32, y: f32) -> Option<Section> {
+        let at = self.panels.iter().position(|panel| panel.contains(x, y))?;
+        self.sections.get(at).copied()
+    }
+
+    /// `order` with `held` moved to where the pointer is: after every other
+    /// piece whose middle it has passed.
+    pub fn reorder(&self, order: Order, held: Section, x: f32) -> Order {
+        let mut next: Vec<Section> = order.into_iter().filter(|&s| s != held).collect();
+        let middle = |section: Section| self.section(section).map(|piece| piece.x + piece.w / 2.0);
+        let ahead = next.iter().position(|&s| middle(s).is_some_and(|middle| middle >= x));
+        // With none ahead it goes to the end, and with none passed to the front.
+        let at = ahead.map_or(next.len(), |ahead| {
+            let passed = next[..ahead].iter().rposition(|&s| middle(s).is_some());
+            passed.map_or(0, |passed| passed + 1)
+        });
+        next.insert(at, held);
+        let next = Order::try_from(next).unwrap_or(order);
+        // Moving past a piece that is not on show changes nothing to be seen.
+        let shown = |order: Order| order.into_iter().filter(|s| self.sections.contains(s));
+        if shown(next).eq(shown(order)) {
+            order
+        } else {
+            next
+        }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Target> {
@@ -510,9 +622,80 @@ mod tests {
         assert!(width <= M.max_width(5));
     }
 
+    /// A bar 48 high at 96 DPI, its pieces in their usual order.
+    fn usual(width: f32, count: usize, align: Align, widgets: [f32; 2]) -> BarLayout {
+        BarLayout::new(width, 48.0, count, 1.0, align, usual_order(align), widgets)
+    }
+
+    /// A centred bar with everything on it, 2000 wide.
+    fn ordered(order: Order) -> BarLayout {
+        BarLayout::new(2000.0, 48.0, 4, 1.0, Align::Center, order, [290.0, 236.0])
+    }
+
+    #[test]
+    fn pieces_come_in_the_order_given() {
+        use Section::{Apps, Media, Stats, System};
+        for align in [Align::Center, Align::Left] {
+            for order in [[System, Apps, Stats, Media], [Media, System, Stats, Apps]] {
+                let bar = BarLayout::new(2000.0, 48.0, 4, 1.0, align, order, [290.0, 236.0]);
+                assert_eq!(bar.sections, order);
+                assert!(bar.panels.windows(2).all(|p| p[0].x + p[0].w <= p[1].x - 8.0));
+                assert!(bar.panels[0].x >= 0.0 && bar.panels[3].x + bar.panels[3].w <= 2000.0);
+                // What is on a piece goes with it.
+                let system = bar.section(System).unwrap();
+                assert!(system.contains(bar.tray.x, 24.0) && system.contains(bar.clock.x, 24.0));
+                assert_eq!(bar.hit(bar.clock.x + 1.0, 24.0), Some(Target::Clock));
+                let stats = bar.section(Stats).unwrap();
+                assert!(stats.contains(bar.stats.unwrap().x, 24.0));
+            }
+        }
+        // Centred apps stay in the middle whatever is on either side.
+        let spot = |bar: BarLayout| bar.section(Apps).unwrap().x;
+        assert_eq!(spot(ordered([Media, Stats, Apps, System])), spot(ordered([System, Apps, Stats, Media])));
+    }
+
+    #[test]
+    fn a_dragged_piece_goes_past_the_middles_it_crosses() {
+        use Section::{Apps, Media, Stats, System};
+        let order = [Media, Stats, Apps, System];
+        let bar = ordered(order);
+        let middle = |section| {
+            let piece = bar.section(section).unwrap();
+            piece.x + piece.w / 2.0
+        };
+        // Where it was picked up, nothing moves.
+        assert_eq!(bar.reorder(order, System, middle(System)), order);
+        let next = bar.reorder(order, System, middle(Apps) - 1.0);
+        assert_eq!(next, [Media, Stats, System, Apps]);
+        // Held still there, it stays where it has got to.
+        assert_eq!(ordered(next).reorder(next, System, middle(Apps) - 1.0), next);
+        assert_eq!(bar.reorder(order, Media, 1999.0), [Stats, Apps, System, Media]);
+        assert_eq!(bar.reorder(order, System, 0.0), [System, Media, Stats, Apps]);
+    }
+
+    #[test]
+    fn a_piece_that_is_not_on_show_does_not_count() {
+        use Section::{Apps, Media, Stats, System};
+        let order = [Media, Stats, Apps, System];
+        let bare = usual(2000.0, 4, Align::Center, [0.0; 2]);
+        assert_eq!(bare.sections, [Apps, System]);
+        assert_eq!(bare.reorder(order, Apps, 0.0), order);
+        assert_eq!(bare.reorder(order, System, 0.0), [System, Media, Stats, Apps]);
+    }
+
+    #[test]
+    fn an_order_is_read_back_only_when_whole() {
+        let order = [Section::System, Section::Apps, Section::Media, Section::Stats];
+        assert_eq!(order_text(order), "system, apps, media, stats");
+        assert_eq!(parse_order(&order_text(order)), Some(order));
+        for wrong in ["auto", "apps, system", "apps, apps, media, stats", "a, b, c, d"] {
+            assert_eq!(parse_order(wrong), None);
+        }
+    }
+
     #[test]
     fn bar_centres_apps_and_hits_them() {
-        let bar = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center, [0.0; 2]);
+        let bar = usual(1000.0, 3, Align::Center, [0.0; 2]);
         let last = bar.apps[2];
         assert_eq!(bar.start.x, 1000.0 - (last.x + last.w));
         assert_eq!(bar.hit(last.x + 1.0, 20.0), Some(Target::App(2)));
@@ -524,7 +707,7 @@ mod tests {
     fn crowded_bar_never_overlaps_the_system_items() {
         for count in [0, 1, 12, 40, 200] {
             for align in [Align::Center, Align::Left] {
-                let bar = BarLayout::new(800.0, 48.0, count, 1.0, align, [0.0; 2]);
+                let bar = usual(800.0, count, align, [0.0; 2]);
                 let end = bar.apps.last().map_or(bar.start.x + bar.start.w, |b| b.x + b.w);
                 assert!(bar.start.x >= 0.0 && end <= bar.quick.x, "{count} apps overflow");
             }
@@ -533,19 +716,19 @@ mod tests {
 
     #[test]
     fn widgets_take_the_left_of_a_centred_bar_and_make_way_on_a_narrow_one() {
-        let bar = BarLayout::new(2000.0, 48.0, 30, 1.0, Align::Center, [290.0, 236.0]);
+        let bar = usual(2000.0, 30, Align::Center, [290.0, 236.0]);
         let (media, stats) = (bar.media.unwrap(), bar.stats.unwrap());
         assert!(media.x + media.w < stats.x && stats.x + stats.w < bar.start.x);
         assert_eq!(bar.hit(media.x + 1.0, 20.0), Some(Target::Media));
         assert_eq!(bar.hit(stats.x + 1.0, 20.0), Some(Target::Stats));
 
         // On the left, the apps come first and the widgets end the bar.
-        let left = BarLayout::new(2000.0, 48.0, 30, 1.0, Align::Left, [290.0, 236.0]);
+        let left = usual(2000.0, 30, Align::Left, [290.0, 236.0]);
         let (media, stats) = (left.media.unwrap(), left.stats.unwrap());
         assert!(left.apps[29].x + left.apps[29].w < media.x);
         assert!(media.x + media.w < stats.x && stats.x + stats.w < left.tray.x);
 
-        let narrow = BarLayout::new(800.0, 48.0, 3, 1.0, Align::Center, [290.0, 236.0]);
+        let narrow = usual(800.0, 3, Align::Center, [290.0, 236.0]);
         assert!(narrow.stats.is_some() && narrow.media.is_none());
     }
 
@@ -553,7 +736,7 @@ mod tests {
     fn each_kind_of_thing_has_its_own_glass() {
         for align in [Align::Center, Align::Left] {
             for (width, count) in [(2000.0, 30), (1400.0, 4), (800.0, 40)] {
-                let bar = BarLayout::new(width, 48.0, count, 1.0, align, [290.0, 236.0]);
+                let bar = usual(width, count, align, [290.0, 236.0]);
                 let widgets = [bar.media, bar.stats].iter().flatten().count();
                 assert_eq!(bar.panels.len(), widgets + 2);
                 let mut panels = bar.panels.clone();
@@ -570,8 +753,8 @@ mod tests {
 
     #[test]
     fn a_left_bar_starts_at_the_edge() {
-        let centred = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Center, [0.0; 2]);
-        let left = BarLayout::new(1000.0, 48.0, 3, 1.0, Align::Left, [0.0; 2]);
+        let centred = usual(1000.0, 3, Align::Center, [0.0; 2]);
+        let left = usual(1000.0, 3, Align::Left, [0.0; 2]);
         assert_eq!(left.start.x, 4.0);
         assert_eq!(left.apps[1].x - left.start.x, centred.apps[1].x - centred.start.x);
         assert_eq!((left.quick, left.clock), (centred.quick, centred.clock));

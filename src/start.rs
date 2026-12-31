@@ -169,8 +169,16 @@ impl StartMenu {
             .collect();
     }
 
-    /// Shows the menu above the taskbar and takes the keyboard.
-    pub fn open(&mut self, config: &Config, theme: &Theme, renderer: &Renderer) -> Result<()> {
+    /// Shows the menu above the taskbar and takes the keyboard. `over` is
+    /// where on the screen the Start button's piece of the bar is, from its left
+    /// edge to its right.
+    pub fn open(
+        &mut self,
+        over: (i32, i32),
+        config: &Config,
+        theme: &Theme,
+        renderer: &Renderer,
+    ) -> Result<()> {
         if self.apps.is_empty() {
             self.apps = apps::installed()?;
         }
@@ -189,11 +197,13 @@ impl StartMenu {
         let width = ((WIDTH * s) as i32).min(work.right - work.left);
         // Leaves the top of the screen to the island.
         let height = ((HEIGHT * s) as i32).min(work.bottom - work.top - (64.0 * s) as i32);
-        // Above the Start button, wherever the taskbar has it.
+        // Above the Start button, wherever its piece has been put.
         let x = match config.taskbar_align {
-            Align::Left => work.left + (6.0 * s) as i32,
-            Align::Center => work.left + (work.right - work.left - width) / 2,
+            Align::Left => over.0,
+            Align::Center => (over.0 + over.1 - width) / 2,
         };
+        let edge = work.left + (6.0 * s) as i32;
+        let x = x.min(work.right - (6.0 * s) as i32 - width).max(edge);
         let y = work.bottom - height - (4.0 * s) as i32;
         self.glass.place(x, y, width, height)?;
         self.glass.set_tint(theme.tint)?;

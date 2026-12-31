@@ -47,6 +47,7 @@ pub const DELETE_GROUP: usize = 12;
 pub const RUN_AS_ADMIN: usize = 13;
 pub const UNINSTALL: usize = 14;
 pub const END_TASK: usize = 15;
+pub const RESET_ORDER: usize = 16;
 /// Plus the group's position in the list.
 pub const GROUP: usize = 100;
 
@@ -94,6 +95,7 @@ fn symbol(item: &MenuItem) -> Option<&'static str> {
         DELETE_GROUP | UNINSTALL => "\u{E74D}",
         RUN_AS_ADMIN => "\u{E7EF}",
         END_TASK => "\u{E71A}",
+        RESET_ORDER => "\u{E7A7}",
         GROUP.. => "\u{E8B7}",
         _ => return None,
     })
