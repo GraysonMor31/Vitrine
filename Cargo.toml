@@ -1,6 +1,6 @@
 [package]
 name = "vitrine"
-version = "1.0.0-beta1"
+version = "1.0.0-beta2"
 edition = "2021"
 description = "A small glass dock and dynamic island for Windows 11"
 publish = false
