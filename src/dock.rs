@@ -7,13 +7,14 @@ use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::config::Config;
 use crate::drag::{self, Drag};
 use crate::draw::fill;
 use crate::feed::Snapshot;
-use crate::glass::{draw_rim, Bounds, Glass, Renderer};
+use crate::frames::Frames;
+use crate::glass::{draw_glass, draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{arrange, DockMetrics, Slot};
 use crate::spring::Spring;
 use crate::theme::Theme;
@@ -38,6 +39,8 @@ pub struct Dock {
     hover: Spring,
     tracking: bool,
     last_tick: Option<Instant>,
+    /// Ticks the animation while something is moving.
+    frames: Option<Frames>,
     /// The pin being pressed or dragged, by path.
     drag: Option<Drag<String>>,
     shown: Shown,
@@ -68,6 +71,7 @@ impl Dock {
             hover: Spring::new(0.0, 380.0, 34.0),
             tracking: false,
             last_tick: None,
+            frames: None,
             drag: None,
             shown: Shown::default(),
             unit: 1.0,
@@ -202,7 +206,7 @@ impl Dock {
         let Self { pins, shown, media_hover, stats_hover, unit, .. } = self;
         let (u, pad) = (*unit, self.metrics.pad);
         self.glass.draw(|target| {
-            draw_rim(target, panel, radius, theme.rim, hairline)?;
+            draw_glass(target, panel, radius, theme, hairline)?;
 
             let painter = Painter { target, renderer, theme, u };
             let Shown { latest, cover, .. } = shown;
@@ -252,7 +256,7 @@ impl Dock {
     fn animate(&mut self) {
         if self.last_tick.is_none() {
             self.last_tick = Some(Instant::now());
-            unsafe { SetTimer(Some(self.glass.hwnd), ANIMATION_TIMER, 15, None) };
+            self.frames = Some(Frames::start(self.glass.hwnd, ANIMATION_TIMER));
         }
     }
 
@@ -315,13 +319,16 @@ impl Dock {
         let (ANIMATION_TIMER, Some(last)) = (id, self.last_tick) else {
             return Ok(());
         };
+        if let Some(frames) = &self.frames {
+            frames.taken();
+        }
         let now = Instant::now();
         if self.hover.step((now - last).as_secs_f32()) {
             self.last_tick = Some(now);
         } else {
             // At rest: stop the timer so idle CPU use is zero.
             self.last_tick = None;
-            let _ = unsafe { KillTimer(Some(self.glass.hwnd), ANIMATION_TIMER) };
+            self.frames = None;
         }
         self.render(renderer, theme)
     }

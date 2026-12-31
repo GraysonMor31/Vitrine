@@ -13,12 +13,13 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, KillTimer, SetTimer};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetTimer};
 
 use crate::config::{Config, Setting};
 use crate::draw::{fade, font, symbols, text};
 use crate::feed::Snapshot;
-use crate::glass::{draw_rim, Bounds, Glass, Renderer};
+use crate::frames::Frames;
+use crate::glass::{draw_glass, Bounds, Glass, Renderer};
 use crate::spring::Spring;
 use crate::theme::Theme;
 use crate::tools::{self, Tools, View};
@@ -49,6 +50,8 @@ pub struct Island {
     /// From the card to an open tab.
     tab: Spring,
     last_tick: Option<Instant>,
+    /// Ticks the animation while something is moving.
+    frames: Option<Frames>,
     /// What is on screen, so the clock timer only repaints on a change.
     shown: Lines,
     player: Shown,
@@ -79,6 +82,7 @@ impl Island {
             card: Spring::new(0.0, 300.0, 28.0),
             tab: Spring::new(0.0, 300.0, 28.0),
             last_tick: None,
+            frames: None,
             shown: Lines::default(),
             player: Shown::default(),
             player_hover: None,
@@ -241,7 +245,7 @@ impl Island {
         let dwrite = &renderer.dwrite;
         tools.draw(theme, renderer, |tabs| {
             glass.draw(|target| {
-                draw_rim(target, panel, radius, theme.rim, s.max(1.0))?;
+                draw_glass(target, panel, radius, theme, s.max(1.0))?;
                 // An open tab is uncovered as the panel grows.
                 if view == View::Open {
                     return tabs(target);
@@ -305,7 +309,7 @@ impl Island {
     fn animate(&mut self) {
         if self.last_tick.is_none() {
             self.last_tick = Some(Instant::now());
-            unsafe { SetTimer(Some(self.glass.hwnd), ANIMATION_TIMER, 15, None) };
+            self.frames = Some(Frames::start(self.glass.hwnd, ANIMATION_TIMER));
         }
     }
 
@@ -419,6 +423,9 @@ impl Island {
     pub fn timer(&mut self, id: usize, renderer: &Renderer, theme: &Theme) -> Result<()> {
         match (id, self.last_tick) {
             (ANIMATION_TIMER, Some(last)) => {
+                if let Some(frames) = &self.frames {
+                    frames.taken();
+                }
                 let now = Instant::now();
                 let dt = (now - last).as_secs_f32();
                 // Both are stepped, whether or not the first is still moving.
@@ -427,7 +434,7 @@ impl Island {
                     self.last_tick = Some(now);
                 } else {
                     self.last_tick = None;
-                    let _ = unsafe { KillTimer(Some(self.glass.hwnd), ANIMATION_TIMER) };
+                    self.frames = None;
                 }
                 self.render(renderer, theme)
             }
@@ -573,6 +580,60 @@ mod tests {
             .unwrap();
         assert!(!island.open());
         island.flush();
+    }
+
+    #[test]
+    #[ignore = "saves pictures to target/look"]
+    fn look() {
+        let (_folder, mut island, theme) = island();
+        let renderer = testing::renderer();
+        island.player.latest = song();
+        // Without art: a decoded cover belongs to the surface it was made for.
+        island.player.latest.playing.as_mut().unwrap().art = None;
+        island.tools.point(true);
+        island.follow(&theme).unwrap();
+        settle(&mut island, &theme);
+        let size = (EXPANDED.0.max(tools::OPEN.0) + 16.0, island.card_height());
+        let clear = windows::UI::Color::default();
+        testing::look("island-card", size, clear, 28.0, || {
+            let (panel, radius) = island.panel();
+            island.glass.draw(|target| {
+                crate::draw::fill(target, panel, radius, fade(theme.subtle, 0.0))
+            })
+            .unwrap();
+            paint_tint(&island, &theme);
+            island.render(renderer, &theme).unwrap();
+        });
+        let (card, _) = island.panel();
+        let wide = (card.w - 24.0) / 4.0;
+        for (name, at) in [("island-tasks", 1.5), ("island-focus", 3.5)] {
+            island.tools.release(card.x + 12.0 + wide * at, card.h - tools::TAB_ROW / 2.0);
+            island.follow(&theme).unwrap();
+            settle(&mut island, &theme);
+            for unit in "Water the plants\rSend the invoice\r".encode_utf16() {
+                island.character(unit, renderer, &theme).unwrap();
+            }
+            let size = (size.0, tools::OPEN.1);
+            testing::look(name, size, clear, 22.0, || {
+                paint_tint(&island, &theme);
+                island.render(renderer, &theme).unwrap();
+            });
+            island.tools.release(card.w - 20.0, 26.0);
+            island.tools.point(true);
+            island.follow(&theme).unwrap();
+            settle(&mut island, &theme);
+        }
+    }
+
+    fn paint_tint(island: &Island, theme: &Theme) {
+        let (panel, radius) = island.panel();
+        let shade = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+            r: f32::from(theme.tint.R) / 255.0,
+            g: f32::from(theme.tint.G) / 255.0,
+            b: f32::from(theme.tint.B) / 255.0,
+            a: f32::from(theme.solid_tint(OPEN_ALPHA).A) / 255.0,
+        };
+        island.glass.draw(|target| crate::draw::fill(target, panel, radius, shade)).unwrap();
     }
 
     #[test]

@@ -33,7 +33,7 @@ use windows_numerics::Vector2;
 use crate::color::Rgb;
 use crate::config::{expand_env, Config, Setting, ThemeChoice};
 use crate::draw::{fade, fill, font, single_line, text};
-use crate::glass::{draw_rim, Bounds, Glass, Renderer};
+use crate::glass::{draw_glass, draw_rim, Bounds, Glass, Renderer};
 use crate::layout::Align;
 use crate::theme::{self, Theme};
 use crate::wallpaper::{self, Fit};
@@ -104,13 +104,15 @@ pub fn hit_test(hwnd: HWND, lparam: LPARAM) -> Option<u32> {
 enum Page {
     Appearance,
     Taskbar,
+    Island,
     Pins,
     Wallpaper,
 }
 
-const PAGES: [(Page, &str); 4] = [
+const PAGES: [(Page, &str); 5] = [
     (Page::Appearance, "Appearance"),
-    (Page::Taskbar, "Taskbar and dock"),
+    (Page::Taskbar, "Taskbar"),
+    (Page::Island, "Island and dock"),
     (Page::Pins, "Pinned apps"),
     (Page::Wallpaper, "Wallpaper"),
 ];
@@ -356,6 +358,7 @@ impl Settings {
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
         }
+        self.glass.enter(14.0 * self.scale, 180);
         Ok(())
     }
 
@@ -511,7 +514,7 @@ impl Settings {
             toggle("Use Vitrine taskbar", config.taskbar),
             Some(Act::Set(Setting::Taskbar(!config.taskbar))),
         );
-        page.note("Replaces the Windows taskbar and the dock. No tray icons yet.");
+        page.note("Replaces the Windows taskbar and the dock.");
         page.row(
             34.0,
             6.0,
@@ -534,7 +537,7 @@ impl Settings {
         let fraction = (size - 36.0) / 36.0;
         page.slider("Taskbar size", format!("{size:.0}"), fraction, Slider::TaskbarSize);
         page.heading("Widgets");
-        page.note("On the taskbar, or the dock. The player is in the island too.");
+        page.note("These also show on the dock, and the player in the island.");
         page.row(
             34.0,
             6.0,
@@ -547,6 +550,10 @@ impl Settings {
             toggle("Player for what is playing", config.media),
             Some(Act::Set(Setting::Media(!config.media))),
         );
+    }
+
+    fn island_and_dock(&self, page: &mut Column, config: &Config) {
+        let toggle = |label, on| Widget::Toggle { label, on };
         page.heading("Island");
         page.note("Point at the clock at the top for its tabs.");
         page.row(
@@ -670,6 +677,7 @@ impl Settings {
         match self.page {
             Page::Appearance => self.appearance(&mut page, config),
             Page::Taskbar => self.taskbar(&mut page, config),
+            Page::Island => self.island_and_dock(&mut page, config),
             Page::Pins => self.pinned(&mut page),
             Page::Wallpaper => self.wallpapers(&mut page),
         }
@@ -931,7 +939,7 @@ impl Settings {
 
         let drawn = self.glass.draw(|target| {
             let paint = Paint { target, renderer, theme, s };
-            draw_rim(target, panel, 14.0 * s, theme.rim, s.max(1.0))?;
+            draw_glass(target, panel, 14.0 * s, theme, s.max(1.0))?;
             let name = Bounds { x: 24.0 * s, y: 0.0, w: SIDEBAR * s, h: TITLE * s };
             paint.words("Vitrine settings", name, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, theme.text)?;
             let divider = Bounds {
@@ -1358,7 +1366,7 @@ mod tests {
     #[test]
     fn the_sidebar_moves_between_pages() {
         let (mut settings, config) = (window(), Config::default());
-        let request = click(&mut settings, &config, tab("Taskbar and dock"));
+        let request = click(&mut settings, &config, tab("Taskbar"));
         assert!(matches!(request, Request::Redraw) && settings.page == Page::Taskbar);
         let request = click(&mut settings, &config, tab("Wallpaper"));
         assert!(matches!(request, Request::LoadWallpaper));
@@ -1374,13 +1382,15 @@ mod tests {
     #[test]
     fn switches_and_choices_save_the_other_value() {
         let (mut settings, config) = (window(), Config::default());
+        settings.page = Page::Island;
+        let tabs = toggle("Weather, to-dos, notes and focus timer");
+        assert_eq!(saved(click(&mut settings, &config, tabs)), [Setting::IslandTabs(false)]);
         settings.page = Page::Taskbar;
         for (name, expected) in [
             ("Use Vitrine taskbar", Setting::Taskbar(true)),
             ("24-hour clock", Setting::Clock24h(true)),
             ("CPU, GPU, memory and network", Setting::Stats(false)),
             ("Player for what is playing", Setting::Media(false)),
-            ("Weather, to-dos, notes and focus timer", Setting::IslandTabs(false)),
         ] {
             assert_eq!(saved(click(&mut settings, &config, toggle(name))), [expected]);
         }
@@ -1589,6 +1599,32 @@ mod tests {
         assert!(same("C:\\A.jpg", "c:\\a.JPG") && !same("a", "b"));
         assert_eq!(rgb(theme::color(Rgb(1, 128, 255))), Rgb(1, 128, 255));
         assert!(hit_test(HWND::default(), LPARAM(0)).is_none());
+    }
+
+    #[test]
+    #[ignore = "saves pictures to target/look"]
+    fn look() {
+        let renderer = testing::renderer();
+        let mut settings = window();
+        settings.size.1 = HEIGHT;
+        settings.open = true;
+        let config = Config::default();
+        settings.pins = ["Explorer", "Notepad"]
+            .map(|name| {
+                let path = format!("C:\\Windows\\{name}.exe");
+                PinRow { name: name.into(), path, missing: false }
+            })
+            .into();
+        settings.wallpaper.monitors = vec!["left".into(), "right".into()];
+        settings.folder = "C:\\Users\\me\\Pictures".into();
+        for (at, (page, _)) in PAGES.into_iter().enumerate() {
+            settings.page = page;
+            let tint = theme().solid_tint(209);
+            testing::look(&format!("settings-{at}"), (WIDTH, HEIGHT), tint, 14.0, || {
+                settings.render(&config, &theme(), renderer).unwrap();
+            });
+        }
+        settings.open = false;
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Text and shape helpers shared by the panels.
 
-use windows::core::{w, Result};
+use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -20,6 +20,18 @@ pub fn fade(color: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a: color.a * alpha, ..color }
 }
 
+/// The cut of Segoe UI Variable drawn for text of `size` pixels: open and
+/// sturdy when small, tighter and finer when large.
+fn face(size: f32) -> PCWSTR {
+    if size < 12.5 {
+        w!("Segoe UI Variable Small")
+    } else if size < 24.0 {
+        w!("Segoe UI Variable Text")
+    } else {
+        w!("Segoe UI Variable Display")
+    }
+}
+
 /// A font that centres its text in whatever box it is drawn into.
 pub fn font(
     dwrite: &IDWriteFactory,
@@ -28,7 +40,7 @@ pub fn font(
 ) -> Result<IDWriteTextFormat> {
     unsafe {
         let style = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable Display"),
+            face(size),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
@@ -128,7 +140,8 @@ pub fn colored(
     Ok(())
 }
 
-pub fn fill(    target: &ID2D1RenderTarget,
+pub fn fill(
+    target: &ID2D1RenderTarget,
     area: Bounds,
     radius: f32,
     color: D2D1_COLOR_F,

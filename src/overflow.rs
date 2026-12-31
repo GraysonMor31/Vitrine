@@ -9,9 +9,9 @@ use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_
 use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_NORMAL;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 
-use crate::draw::{fill, font, single_line, text};
+use crate::draw::{font, single_line, text};
 use crate::flyout::Flyout;
-use crate::glass::{draw_rim, Bounds, Renderer};
+use crate::glass::{draw_glass, draw_rim, Bounds, Renderer};
 use crate::theme::Theme;
 use crate::tray::{self, Click, Item};
 use crate::icons;
@@ -117,6 +117,7 @@ impl Overflow {
         theme: &Theme,
     ) -> Result<()> {
         self.fly.track();
+        self.fly.glass.glow(Some((x, y)), self.fly.scale, theme);
         let hover = self.at(x, y);
         if hover != self.hover {
             self.hover = hover;
@@ -128,6 +129,7 @@ impl Overflow {
     pub fn pointer_left(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
         self.fly.left();
         self.hover = None;
+        self.fly.glass.glow(None, self.fly.scale, theme);
         self.render(renderer, theme)
     }
 
@@ -173,12 +175,10 @@ impl Overflow {
             None if items.is_empty() => "No background apps",
             None => "Background apps",
         };
+        fly.glass.lens(hover.and_then(|at| cells.get(at).copied()), 8.0 * s, theme.hover);
         fly.glass.draw(|target| {
-            draw_rim(target, panel, radius, theme.rim, s.max(1.0))?;
-            for (at, (item, cell)) in items.iter().zip(cells.iter()).enumerate() {
-                if *hover == Some(at) {
-                    fill(target, *cell, 8.0 * s, theme.hover)?;
-                }
+            draw_glass(target, panel, radius, theme, s.max(1.0))?;
+            for (item, cell) in items.iter().zip(cells.iter()) {
                 let edge = 20.0 * s;
                 let spot = Bounds {
                     x: cell.x + (cell.w - edge) / 2.0,

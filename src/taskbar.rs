@@ -28,7 +28,7 @@ use crate::config::Config;
 use crate::drag::{self, Drag};
 use crate::draw::{fill, font, symbols, text};
 use crate::feed::Snapshot;
-use crate::glass::{draw_rim, Bounds, Glass, Renderer};
+use crate::glass::{draw_glass, draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{Align, BarLayout, Target};
 use crate::network::{self, Link};
 use crate::quick::{link_glyph, volume_glyph};
@@ -277,10 +277,9 @@ impl Taskbar {
         let layout = self.layout();
         let hairline = self.scale.max(1.0);
         let s = self.unit();
-        let panel = Bounds { x: 0.0, y: 0.0, w: self.size.0, h: self.size.1 };
         let radius = 14.0 * s;
-        self.glass.set_panel(panel, radius)?;
-        self.glass.set_input_region(panel, radius);
+        self.glass.set_panels(&layout.panels, radius)?;
+        self.glass.set_input_regions(&layout.panels, radius);
 
         // A button being dragged stays lit wherever it has got to.
         let held = self.drag.as_ref().filter(|drag| drag.moving);
@@ -289,21 +288,20 @@ impl Taskbar {
         let Self {
             glass, buttons, icons, hover, media_hover, shown, foreground, time, status, ..
         } = self;
+        let hovered = match *hover {
+            _ if held.is_some() => held.and_then(|i| layout.apps.get(i).copied()),
+            Some(Target::Start) => Some(layout.start),
+            Some(Target::Tray) => Some(layout.tray),
+            Some(Target::QuickSettings) => Some(layout.quick),
+            Some(Target::Clock) => Some(layout.clock),
+            Some(Target::App(i)) => layout.apps.get(i).copied(),
+            // The widgets light up their own parts.
+            Some(Target::Media | Target::Stats) | None => None,
+        };
+        glass.lens(hovered, 8.0 * s, theme.hover);
         glass.draw(|target| {
-            draw_rim(target, panel, radius, theme.rim, hairline)?;
-
-            let hovered = match *hover {
-                _ if held.is_some() => held.and_then(|i| layout.apps.get(i).copied()),
-                Some(Target::Start) => Some(layout.start),
-                Some(Target::Tray) => Some(layout.tray),
-                Some(Target::QuickSettings) => Some(layout.quick),
-                Some(Target::Clock) => Some(layout.clock),
-                Some(Target::App(i)) => layout.apps.get(i).copied(),
-                // The widgets light up their own parts.
-                Some(Target::Media | Target::Stats) | None => None,
-            };
-            if let Some(area) = hovered {
-                fill(target, area, 8.0 * s, theme.hover)?;
+            for &panel in &layout.panels {
+                draw_glass(target, panel, radius, theme, hairline)?;
             }
 
             start_glyph(target, layout.start, s, theme)?;
@@ -383,6 +381,7 @@ impl Taskbar {
             win::track_leave(self.glass.hwnd);
             self.tracking = true;
         }
+        self.glass.glow(Some((x, y)), self.unit(), theme);
         let slack = drag::SLACK * self.scale;
         if let Some(held) = &mut self.drag {
             if held.follow(x, y, slack) {
@@ -458,6 +457,7 @@ impl Taskbar {
         self.tracking = false;
         self.hover = None;
         self.media_hover = None;
+        self.glass.glow(None, self.unit(), theme);
         self.render(renderer, theme)
     }
 
@@ -668,6 +668,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "saves pictures to target/look"]
+    fn look() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut bar = bar();
+        bar.size = (1500.0, 48.0);
+        let apps = ["explorer.exe", "System32\\notepad.exe", "System32\\cmd.exe"];
+        bar.pins = apps
+            .map(|file| Pin { path: format!("C:\\Windows\\{file}"), exe: None })
+            .into();
+        let open = [OpenWindow { id: 1, exe: "C:\\Windows\\explorer.exe".into(), app_id: None }];
+        bar.buttons = arrange(&bar.pins, &open, &[]);
+        bar.foreground = 1;
+        bar.shown.want_stats = true;
+        bar.shown.want_media = true;
+        bar.shown.latest.playing = Some(NowPlaying {
+            app: "player".into(),
+            title: "A song with a long name".into(),
+            artist: "Someone".into(),
+            playing: true,
+            can_previous: true,
+            can_next: true,
+            art: None,
+        });
+        bar.time = ("2:14 PM".into(), "Thu, Dec 31".into());
+        bar.status = (Link::Wired, Some(Volume { level: 0.7, muted: false }));
+        bar.hover = Some(Target::QuickSettings);
+        for (name, align) in [("taskbar", Align::Center), ("taskbar-left", Align::Left)] {
+            bar.align = align;
+            // An icon belongs to the picture it was loaded for.
+            bar.icons.clear();
+            let panels = bar.layout().panels;
+            testing::look_pieces(name, (1500.0, 48.0), theme.tint, 14.0, &panels, || {
+                bar.active = true;
+                bar.render(renderer, &theme).unwrap();
+            });
+        }
+        bar.active = false;
+    }
+
+    #[test]
     fn the_bar_paints_all_it_holds() {
         let renderer = testing::renderer();
         let theme = crate::theme::current(&Config::default());
@@ -677,8 +718,7 @@ mod tests {
         bar.shown.want_media = true;
         // Only so that it paints: nothing of the desktop is touched.
         bar.active = true;
-        let mut latest = Snapshot::default();
-        latest.playing = Some(NowPlaying {
+        let playing = NowPlaying {
             app: "player".into(),
             title: "song".into(),
             artist: "someone".into(),
@@ -686,7 +726,8 @@ mod tests {
             can_previous: false,
             can_next: true,
             art: None,
-        });
+        };
+        let latest = Snapshot { playing: Some(playing), ..Snapshot::default() };
         bar.foreground = 1;
         bar.take(latest, renderer, &theme).unwrap();
         for x in [20.0, 700.0, 1380.0] {

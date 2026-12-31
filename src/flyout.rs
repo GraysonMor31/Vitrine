@@ -89,6 +89,7 @@ impl Flyout {
             }
             let _ = SetFocus(Some(hwnd));
         }
+        self.glass.enter(16.0 * self.scale, 180);
     }
 
     pub fn close(&mut self) -> Result<()> {

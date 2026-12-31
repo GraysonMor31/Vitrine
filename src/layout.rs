@@ -55,13 +55,17 @@ pub struct BarLayout {
     pub tray: Bounds,
     pub quick: Bounds,
     pub clock: Bounds,
+    /// The pieces of glass the items sit on, with the desktop between them.
+    pub panels: Vec<Bounds>,
 }
 
 impl BarLayout {
-    /// Start and the apps sit together, in the middle or at the left, and system
-    /// items at the right. App buttons narrow when there are too many to fit.
-    /// `widgets` are the widths asked for by the player and the figures, 0 for
-    /// none; a narrow bar does without them.
+    /// Each kind of thing has its own piece of glass. Start and the apps sit
+    /// together, in the middle or at the left, and system items at the right.
+    /// The player and the figures take the left when the apps are centred, and
+    /// sit beside the system items when they are not. App buttons narrow when
+    /// there are too many to fit. `widgets` are the widths asked for by the
+    /// player and the figures, 0 for none; a narrow bar does without them.
     pub fn new(
         width: f32,
         height: f32,
@@ -72,8 +76,11 @@ impl BarLayout {
     ) -> Self {
         let pad = 4.0 * scale;
         let gap = 4.0 * scale;
+        // The desktop showing between two pieces.
+        let split = 8.0 * scale;
         let side = height - pad * 2.0;
         let item = |x: f32, w: f32| Bounds { x, y: pad, w, h: side };
+        let piece = |from: f32, to: f32| Bounds { x: from, y: 0.0, w: to - from, h: height };
 
         let clock = item(width - pad - 100.0 * scale, 100.0 * scale);
         // Wide enough for the network and sound symbols side by side.
@@ -81,36 +88,73 @@ impl BarLayout {
         let quick = item(clock.x - gap - wide, wide);
         let narrow = side * 0.7;
         let tray = item(quick.x - gap - narrow, narrow);
+        let system = piece(tray.x - pad, width);
 
-        // Leaves the apps room for at least a handful.
-        let least = pad + side * 8.0;
-        let mut edge = tray.x;
-        let mut widget = |wanted: f32| {
-            let x = edge - gap - wanted;
-            (wanted > 0.0 && x >= least).then(|| {
-                edge = x;
-                item(x, wanted)
-            })
+        // Leaves the apps room for at least a handful. The figures get theirs
+        // first, then the player.
+        let least = pad * 2.0 + side * 8.0;
+        let mut spare = system.x - split - least;
+        let mut fits = |wanted: f32| {
+            let needs = wanted + pad * 2.0 + split;
+            let fits = wanted > 0.0 && needs <= spare;
+            if fits {
+                spare -= needs;
+            }
+            fits.then_some(wanted)
         };
-        // The figures sit next to quick settings, the player beyond them.
-        let stats = widget(widgets[1]);
-        let media = widget(widgets[0]);
+        let figures = fits(widgets[1]);
+        let player = fits(widgets[0]);
 
-        let room = (edge - gap - pad).max(0.0);
+        // Where the apps' piece may start and end.
+        let (mut from, mut to) = (0.0, system.x - split);
+        let mut panels = Vec::new();
+        let mut widget = |x: f32, wanted: f32| {
+            panels.push(piece(x, x + wanted + pad * 2.0));
+            item(x + pad, wanted)
+        };
+        let (media, stats) = match align {
+            // Reading from the left: the player, then the figures.
+            Align::Center => {
+                let mut place = |wanted: Option<f32>| {
+                    wanted.map(|wanted| {
+                        let spot = widget(from, wanted);
+                        from += wanted + pad * 2.0 + split;
+                        spot
+                    })
+                };
+                (place(player), place(figures))
+            }
+            // The same order, ending at the system items.
+            Align::Left => {
+                let mut place = |wanted: Option<f32>| {
+                    wanted.map(|wanted| {
+                        let x = to - wanted - pad * 2.0;
+                        to = x - split;
+                        widget(x, wanted)
+                    })
+                };
+                let stats = place(figures);
+                (place(player), stats)
+            }
+        };
+
+        let room = (to - from - pad * 2.0).max(0.0);
         let n = count as f32;
         // Each app takes one step: a gap and then its button. Both shrink.
         let step = ((room - side).max(0.0) / n.max(1.0)).min(side + gap);
         let spacing = gap.min(step / 4.0);
         let total = side + n * step;
         let left = match align {
-            Align::Center => ((width - total) / 2.0).min(pad + room - total).max(pad),
+            Align::Center => ((width - total) / 2.0).min(to - pad - total).max(from + pad),
             Align::Left => pad,
         };
 
         let apps = (0..count)
             .map(|i| item(left + side + spacing + i as f32 * step, step - spacing))
             .collect();
-        Self { start: item(left, side), apps, media, stats, tray, quick, clock }
+        panels.push(piece(left - pad, left + total + pad));
+        panels.push(system);
+        Self { start: item(left, side), apps, media, stats, tray, quick, clock, panels }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Target> {
@@ -488,16 +532,40 @@ mod tests {
     }
 
     #[test]
-    fn widgets_sit_before_quick_settings_and_make_way_on_a_narrow_bar() {
+    fn widgets_take_the_left_of_a_centred_bar_and_make_way_on_a_narrow_one() {
         let bar = BarLayout::new(2000.0, 48.0, 30, 1.0, Align::Center, [290.0, 236.0]);
         let (media, stats) = (bar.media.unwrap(), bar.stats.unwrap());
-        assert!(bar.apps[29].x + bar.apps[29].w <= media.x);
-        assert!(media.x + media.w < stats.x && stats.x + stats.w < bar.quick.x);
+        assert!(media.x + media.w < stats.x && stats.x + stats.w < bar.start.x);
         assert_eq!(bar.hit(media.x + 1.0, 20.0), Some(Target::Media));
         assert_eq!(bar.hit(stats.x + 1.0, 20.0), Some(Target::Stats));
 
+        // On the left, the apps come first and the widgets end the bar.
+        let left = BarLayout::new(2000.0, 48.0, 30, 1.0, Align::Left, [290.0, 236.0]);
+        let (media, stats) = (left.media.unwrap(), left.stats.unwrap());
+        assert!(left.apps[29].x + left.apps[29].w < media.x);
+        assert!(media.x + media.w < stats.x && stats.x + stats.w < left.tray.x);
+
         let narrow = BarLayout::new(800.0, 48.0, 3, 1.0, Align::Center, [290.0, 236.0]);
         assert!(narrow.stats.is_some() && narrow.media.is_none());
+    }
+
+    #[test]
+    fn each_kind_of_thing_has_its_own_glass() {
+        for align in [Align::Center, Align::Left] {
+            for (width, count) in [(2000.0, 30), (1400.0, 4), (800.0, 40)] {
+                let bar = BarLayout::new(width, 48.0, count, 1.0, align, [290.0, 236.0]);
+                let widgets = [bar.media, bar.stats].iter().flatten().count();
+                assert_eq!(bar.panels.len(), widgets + 2);
+                let mut panels = bar.panels.clone();
+                panels.sort_by(|a, b| a.x.total_cmp(&b.x));
+                // Desktop shows between them, and none leaves the bar.
+                assert!(panels.windows(2).all(|p| p[0].x + p[0].w <= p[1].x - 8.0));
+                assert!(panels.iter().all(|p| p.x >= 0.0 && p.x + p.w <= width));
+                // A gap is nobody's.
+                let between = panels[0].x + panels[0].w + 1.0;
+                assert_eq!(bar.hit(between, 24.0), None);
+            }
+        }
     }
 
     #[test]

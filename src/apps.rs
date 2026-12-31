@@ -221,7 +221,7 @@ mod tests {
             "%VITRINE_TEST_APPS%\\gone.txt".to_string(),
             "shell:AppsFolder\\No.Such_app!App".to_string(),
         ];
-        assert_eq!(super::present(&paths), [there.clone()]);
+        assert_eq!(super::present(&paths), std::slice::from_ref(&there));
         assert!(super::exists(&there) && !super::exists("C:\\no\\such\\file"));
     }
 

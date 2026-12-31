@@ -90,17 +90,20 @@ marked as a pre-release.
   in the island.
 - Live blur and rounded glass, following Windows' light/dark and accent color
   until you choose your own. Solid when Windows transparency effects are off.
+- A highlight that glides to what you point at, with a soft light under the
+  pointer. Panels slide in, unless Windows' animation effects are off.
 - Hides while something is full-screen.
 
-Right-click any of them for **Settings**, the taskbar switch or quit. Primary
-monitor only for now.
+Right-click the island, the dock, or anywhere on the taskbar but an app for
+**Settings**, the taskbar switch or quit. Primary monitor only for now.
 
 ## Settings
 
 | Page | What it changes |
 | --- | --- |
 | Appearance | Theme, glass color, accent color, glass opacity |
-| Taskbar and dock | Which bar is used, clock style, taskbar alignment and size, the figures and player, the island's tabs, dock icon size and magnification |
+| Taskbar | Which bar is used, clock style, taskbar alignment and size, the figures and player |
+| Island and dock | The island's tabs, dock icon size and magnification |
 | Pinned apps | Add, reorder and remove pins |
 | Wallpaper | Pick from a folder, fit, per display, slideshow |
 
@@ -116,19 +119,22 @@ window afterwards. Errors go to `vitrine.log` beside it.
 
 Turn it on with **Use Vitrine taskbar** in the right-click menu or the settings.
 
-- Start, then pinned and running apps, with the background apps, network and
-  sound, and the clock on the right. Start opens Vitrine's menu; the clock opens
+- The bar is in separate pieces of glass: the apps, the system corner
+  (background apps, network and sound, and the clock) on the right, and the
+  player and figures on their own. Start opens Vitrine's menu; the clock opens
   Windows' notifications.
 - Start and the apps sit in the middle, like a Mac, or at the left, like classic
-  Windows; the Start menu opens above them either way.
+  Windows; the Start menu opens above them either way. With the apps in the
+  middle, the player and figures sit on the left.
 - **Taskbar size** in the settings makes the whole bar smaller or larger.
 - Drag an app to move it. Pinned apps move among themselves and keep the order;
   running ones move among themselves until they close.
 - Click an app to open it, bring it forward or minimize it. Repeated clicks walk
   through its windows. Middle-click opens another window.
-- Right-click a running app and choose **Pin to taskbar**, or a pinned one and
-  choose **Unpin from taskbar**. **End task** stops the app at once, as Task
-  Manager does, so anything unsaved is lost. It is not offered for Explorer.
+- Right-click an app for **New window**, **Pin to taskbar** or **Unpin from
+  taskbar**, **Close all windows** and **End task**. End task stops the app at
+  once, as Task Manager does, so anything unsaved is lost. It is not offered for
+  Explorer.
 - It sets the Windows taskbar to auto-hide and hides it. Auto-hide applies to
   all monitors, so secondary taskbars will hide themselves too.
 
@@ -161,7 +167,8 @@ Click the network and volume symbols.
   networks: saved ones connect at once, and new ones open Windows' own page,
   which asks for the password. Windows lists networks only when location access
   is on.
-- **All quick settings** opens Windows' own.
+- The gear opens Windows' own: quick settings from the first page, and the
+  Network or Sound settings from theirs.
 
 Windows publishes no way to change the output device, so this uses the same
 unpublished interface as other sound switchers; an update could break it.
@@ -280,7 +287,8 @@ use.
 
 | File | Contents |
 | --- | --- |
-| `glass.rs`, `draw.rs` | The reusable glass panel and drawing helpers |
+| `glass.rs`, `effect.rs`, `draw.rs` | The reusable glass panel, its backdrop effect and drawing helpers |
+| `frames.rs` | Pacing animations by the screen's frames |
 | `dock.rs`, `island.rs`, `taskbar.rs`, `start.rs` | The panels |
 | `menu.rs`, `settings.rs` | The right-click menu and the settings window |
 | `feed.rs`, `stats.rs`, `media.rs` | Reading the figures and what is playing, on a background thread |

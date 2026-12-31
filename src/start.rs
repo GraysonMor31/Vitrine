@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{self, Config};
 use crate::drag::{self, Drag};
-use crate::draw::{fade, fill, font, single_line, text, text_width};
-use crate::glass::{draw_rim, Bounds, Glass, Renderer};
+use crate::draw::{fade, fill, font, single_line, symbols, text, text_width};
+use crate::glass::{draw_glass, draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{Align, Move, StartLayout};
 use crate::search::{self, App};
 use crate::theme::Theme;
@@ -212,6 +212,7 @@ impl StartMenu {
                 crate::app::log("start menu: Windows did not give it the keyboard");
             }
             let _ = SetFocus(Some(hwnd));
+            self.glass.enter(24.0 * s, 200);
             // Catch up with installs and removals once it is on screen.
             let _ = PostMessageW(Some(hwnd), REFRESH_MESSAGE, WPARAM(0), LPARAM(0));
         }
@@ -687,6 +688,7 @@ impl StartMenu {
             return Ok(());
         }
         self.pointer = (x, y);
+        self.glass.glow(Some((x, y)), self.scale, theme);
         let slack = drag::SLACK * self.scale;
         if self.drag.as_mut().is_some_and(|held| held.follow(x, y, slack)) {
             if self.carry(x, y) {
@@ -704,6 +706,7 @@ impl StartMenu {
 
     pub fn pointer_left(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
         self.tracking = false;
+        self.glass.glow(None, self.scale, theme);
         // While searching, the selection is what Enter opens, so keep it.
         if self.open && !self.searching() && !self.dragging() && self.selected.is_some() {
             self.selected = None;
@@ -719,6 +722,8 @@ impl StartMenu {
         let scroll = (self.scroll - distance).clamp(0.0, layout.max_scroll());
         if scroll != self.scroll {
             self.scroll = scroll;
+            // The highlight jumps with what it is behind rather than trailing it.
+            self.glass.lens(None, 0.0, theme.hover);
             let (x, y) = self.pointer;
             if self.dragging() {
                 self.carry(x, y);
@@ -751,8 +756,18 @@ impl StartMenu {
         let items = self.items();
         let dwrite = &renderer.dwrite;
 
+        // Behind what is selected, where it shows in the scrolling column.
+        let lit = selected.and_then(|at| layout.items.get(at)).and_then(|area| {
+            let area = layout.on_screen(*area, scroll);
+            let view = layout.view;
+            let y = (area.y + s).max(view.y);
+            let h = (area.y + area.h - s).min(view.y + view.h) - y;
+            (h > 0.0).then_some(Bounds { x: area.x + 2.0 * s, y, w: area.w - 4.0 * s, h })
+        });
+        self.glass.lens(lit, 8.0 * s, theme.hover);
+
         let drawn = self.glass.draw(|target| {
-            draw_rim(target, panel, radius, theme.rim, s.max(1.0))?;
+            draw_glass(target, panel, radius, theme, s.max(1.0))?;
 
             let style = |size: f32, weight| {
                 let style = font(dwrite, size * s, weight)?;
@@ -770,15 +785,12 @@ impl StartMenu {
             let caption = style(11.5, DWRITE_FONT_WEIGHT_NORMAL)?;
 
             let search = layout.search;
-            fill(target, search, 8.0 * s, theme.hover)?;
-            let line = Bounds {
-                x: search.x + 8.0 * s,
-                y: search.y + search.h - 2.0 * s,
-                w: search.w - 16.0 * s,
-                h: 2.0 * s,
-            };
-            fill(target, line, s, theme.accent)?;
-            let inside = Bounds { x: search.x + 14.0 * s, w: search.w - 28.0 * s, ..search };
+            let round = search.h / 2.0;
+            fill(target, search, round, theme.hover)?;
+            draw_rim(target, search, round, fade(theme.accent, 0.55), s.max(1.0))?;
+            let glass = Bounds { x: search.x + 10.0 * s, w: 24.0 * s, ..search };
+            text(target, "\u{E721}", &symbols(dwrite, 14.0 * s)?, glass, theme.subtle)?;
+            let inside = Bounds { x: search.x + 42.0 * s, w: search.w - 58.0 * s, ..search };
             let typed = if typing.is_empty() {
                 // Set back from the caret, which would cross the first letter.
                 let after = Bounds { x: inside.x + 4.0 * s, w: inside.w - 4.0 * s, ..inside };
@@ -810,15 +822,6 @@ impl StartMenu {
                     let area = layout.on_screen(*area, scroll);
                     if area.y + area.h <= view.y || area.y >= view.y + view.h {
                         continue;
-                    }
-                    if selected == Some(index) {
-                        let inset = Bounds {
-                            x: area.x + 2.0 * s,
-                            y: area.y + s,
-                            w: area.w - 4.0 * s,
-                            h: area.h - 2.0 * s,
-                        };
-                        fill(target, inset, 8.0 * s, theme.hover)?;
                     }
                     let (spot, words, font) = if layout.is_tile(index) {
                         let edge = 32.0 * s;
@@ -1230,6 +1233,37 @@ mod tests {
         menu.update(&Config::default(), renderer, &theme).unwrap();
         assert!(!menu.open);
         assert_eq!(menu.apps.len(), 3);
+    }
+
+    #[test]
+    #[ignore = "saves pictures to target/look"]
+    fn look() {
+        let (mut menu, renderer, theme) = menu();
+        let system = |name: &str, file: &str| App {
+            name: name.into(),
+            path: format!("C:\\Windows\\{file}"),
+            target: None,
+        };
+        menu.apps = vec![
+            system("Calculator", "System32\\calc.exe"),
+            system("Character Map", "System32\\charmap.exe"),
+            system("Command Prompt", "System32\\cmd.exe"),
+            system("Explorer", "explorer.exe"),
+            system("Magnifier", "System32\\magnify.exe"),
+            system("Notepad", "System32\\notepad.exe"),
+            system("Registry Editor", "regedit.exe"),
+            system("Task Manager", "System32\\Taskmgr.exe"),
+        ];
+        menu.pins = menu.apps.iter().take(4).map(|app| app.path.clone()).collect();
+        let games = menu.apps.iter().skip(4).map(|app| app.path.clone()).collect();
+        menu.members = vec![("Tools".into(), games)];
+        menu.arrange();
+        menu.selected = Some(1);
+        testing::look("start", (WIDTH, HEIGHT), theme.tint, 16.0, || {
+            menu.open = true;
+            menu.render(renderer, &theme).unwrap();
+        });
+        menu.open = false;
     }
 
     #[test]

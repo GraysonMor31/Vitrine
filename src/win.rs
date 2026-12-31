@@ -131,6 +131,12 @@ pub fn pointer(lparam: LPARAM) -> (f32, f32) {
     (x as f32, y as f32)
 }
 
+/// How far the wheel turned, in notches, positive away from the user.
+pub fn wheel_notches(wparam: usize) -> f32 {
+    // The high word is signed, in units of 120 to a notch.
+    f32::from((wparam >> 16) as u16 as i16) / 120.0
+}
+
 /// The primary monitor minus the Windows taskbar.
 pub fn work_area() -> Result<RECT> {
     let mut rect = RECT::default();
