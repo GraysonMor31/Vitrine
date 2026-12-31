@@ -3,11 +3,13 @@
 //! a clock.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{RECT, SYSTEMTIME};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    ID2D1Bitmap, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -24,15 +26,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::buttons::{arrange, click_action, Action, Button, Pin};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::drag::{self, Drag};
 use crate::draw::{fill, font, symbols, text};
 use crate::feed::Snapshot;
-use crate::glass::{draw_glass, draw_rim, Bounds, Glass, Renderer};
-use crate::layout::{Align, BarLayout, Target};
+use crate::folder::Entry;
+use crate::frames::Frames;
+use crate::glass::{animations, draw_glass, draw_rim, Bounds, Glass, Renderer};
+use crate::layout::{usual_order, Align, BarLayout, Order, Section, Target};
 use crate::network::{self, Link};
 use crate::quick::{link_glyph, volume_glyph};
 use crate::sound::{self, Flow, Volume};
+use crate::spring::Spring;
 use crate::theme::Theme;
 use crate::tray::{self, Tray};
 use crate::widgets::{self, Change, Click, Painter, Shown};
@@ -42,9 +47,29 @@ use crate::{apps, clock, dock, icons, native, win};
 /// Sent by the shell to registered app bars.
 pub const APPBAR_MESSAGE: u32 = WM_APP + 1;
 pub const POLL_TIMER: usize = 3;
+/// Ticks once a frame while something is dragged or gliding.
+const GLIDE_TIMER: usize = 4;
 
 const HEIGHT: f32 = 48.0;
 const MARGIN: f32 = 6.0;
+
+/// What the pointer has hold of.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Held {
+    /// An app button, by key.
+    App(String),
+    /// A whole piece of the bar.
+    Piece(Section),
+}
+
+/// What a drag has left to be saved.
+#[derive(Debug, PartialEq)]
+pub enum Moved {
+    /// The pins, in the order they are now in.
+    Pins(Vec<String>),
+    /// The order of the bar's pieces.
+    Pieces(Order),
+}
 
 pub struct Taskbar {
     pub glass: Glass,
@@ -56,8 +81,21 @@ pub struct Taskbar {
     /// grows and shrinks with it.
     height: f32,
     align: Align,
-    /// The app button being pressed or dragged, by key.
-    drag: Option<Drag<String>>,
+    order: Order,
+    /// What is being pressed or dragged.
+    drag: Option<Drag<Held>>,
+    /// Where it was taken hold of, in pixels from its left edge.
+    grab: f32,
+    /// What has been picked up, until it has glided into its place.
+    lifted: Option<Held>,
+    /// How far right of its place each thing is drawn just now. An app button
+    /// is counted from its piece.
+    slides: HashMap<Held, Spring>,
+    /// Ticks while something is dragged or gliding, and when it last did.
+    frames: Option<Frames>,
+    ticked: Instant,
+    /// The drag has moved since the bar was painted.
+    stale: bool,
     /// The screen space last reserved, to avoid re-announcing it.
     reserved: RECT,
     clock_24h: bool,
@@ -67,6 +105,8 @@ pub struct Taskbar {
     foreground: isize,
     /// By button key. `None` means no icon could be loaded.
     icons: HashMap<String, Option<ID2D1Bitmap>>,
+    /// The unit those were loaded for.
+    icon_unit: f32,
     hover: Option<Target>,
     /// The part of the player under the pointer.
     media_hover: Option<widgets::Button>,
@@ -90,7 +130,14 @@ impl Taskbar {
             size: (1.0, 1.0),
             height: HEIGHT,
             align: Align::Center,
+            order: usual_order(Align::Center),
             drag: None,
+            grab: 0.0,
+            lifted: None,
+            slides: HashMap::new(),
+            frames: None,
+            ticked: Instant::now(),
+            stale: false,
             reserved: RECT::default(),
             clock_24h: false,
             pins: Vec::new(),
@@ -98,6 +145,7 @@ impl Taskbar {
             windows: WindowList::default(),
             foreground: 0,
             icons: HashMap::new(),
+            icon_unit: 0.0,
             hover: None,
             media_hover: None,
             shown: Shown::default(),
@@ -140,15 +188,14 @@ impl Taskbar {
         self.clock_24h = config.clock_24h;
         self.height = config.taskbar_size;
         self.align = config.taskbar_align;
+        self.order = config.taskbar_order.unwrap_or_else(|| usual_order(self.align));
         self.shown.want_stats = config.stats;
         self.shown.want_media = config.media;
-        self.pins = apps::present(&config.pins)
-            .into_iter()
-            .map(|path| Pin { exe: apps::target(&path), path })
-            .collect();
-        self.icons.clear();
+        self.pins = pins(config);
         self.read();
         self.place().map_err(|e| e.to_string())?;
+        // Reading it all took a moment, which a glide under way is not to skip.
+        self.ticked = Instant::now();
         self.glass.set_tint(theme.tint).map_err(|e| e.to_string())
     }
 
@@ -159,6 +206,7 @@ impl Taskbar {
         }
         self.active = false;
         self.drag = None;
+        self.stop_gliding();
         self.reserved = RECT::default();
         let mut data = self.appbar();
         native::appbar(ABM_REMOVE, &mut data);
@@ -221,7 +269,8 @@ impl Taskbar {
     fn layout(&self) -> BarLayout {
         let unit = self.unit();
         let widgets = self.shown.widths(unit);
-        BarLayout::new(self.size.0, self.size.1, self.buttons.len(), unit, self.align, widgets)
+        let (w, h) = self.size;
+        BarLayout::new(w, h, self.buttons.len(), unit, self.align, self.order, widgets)
     }
 
     /// New figures, or news of what is playing.
@@ -249,7 +298,11 @@ impl Taskbar {
         );
 
         let changed = buttons != self.buttons || foreground != self.foreground || time != self.time;
-        self.icons.retain(|key, _| buttons.iter().any(|b| b.key == *key));
+        self.icons.retain(|key, _| {
+            // A group's members are kept under its key, with their own after it.
+            let button = key.split('|').next();
+            buttons.iter().any(|b| Some(b.key.as_str()) == button)
+        });
         self.buttons = buttons;
         self.foreground = foreground;
         self.time = time;
@@ -270,26 +323,68 @@ impl Taskbar {
         Ok(())
     }
 
+    /// How far from its place `what` is drawn.
+    fn offset(&self, what: &Held) -> f32 {
+        self.slides.get(what).map_or(0.0, |slide| slide.value)
+    }
+
+    /// The layout as it is to be drawn, with what is on its way moved there.
+    fn drawn(&self) -> BarLayout {
+        let mut layout = self.layout();
+        if self.slides.is_empty() {
+            return layout;
+        }
+        for (button, area) in self.buttons.iter().zip(&mut layout.apps) {
+            area.x += self.offset(&Held::App(button.key.clone()));
+        }
+        for section in layout.sections.clone() {
+            layout.slide(section, self.offset(&Held::Piece(section)));
+        }
+        layout
+    }
+
     pub fn render(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
         if !self.active {
             return Ok(());
         }
-        let layout = self.layout();
+        let layout = self.drawn();
         let hairline = self.scale.max(1.0);
         let s = self.unit();
         let radius = 14.0 * s;
-        self.glass.set_panels(&layout.panels, radius)?;
-        self.glass.set_input_regions(&layout.panels, radius);
+        if std::mem::replace(&mut self.icon_unit, s) != s {
+            self.icons.clear();
+        }
 
-        // A button being dragged stays lit wherever it has got to.
-        let held = self.drag.as_ref().filter(|drag| drag.moving);
-        let held = held.and_then(|drag| self.buttons.iter().position(|b| b.key == drag.item));
+        // What has been picked up lies over the rest.
+        let top = match self.lifted {
+            Some(Held::Piece(section)) => Some(section),
+            _ => None,
+        };
+        let top_app = match &self.lifted {
+            Some(Held::App(key)) => self.buttons.iter().position(|b| b.key == *key),
+            _ => None,
+        };
+        let mut stacked = layout.sections.clone();
+        stacked.sort_by_key(|&section| Some(section) == top);
+        let panels: Vec<Bounds> = stacked.iter().filter_map(|&s| layout.section(s)).collect();
+        self.glass.set_panels(&panels, radius)?;
+        if self.lifted.is_some() || !self.slides.is_empty() {
+            // Cutting the window to the pieces again every frame would cost more.
+            let all = Bounds { x: 0.0, y: 0.0, w: self.size.0, h: self.size.1 };
+            self.glass.set_input_region(all, 0.0);
+        } else {
+            self.glass.set_input_regions(&panels, radius);
+        }
+
+        let lifted = match top_app {
+            Some(at) => layout.apps.get(at).map(|&area| (area, 8.0 * s)),
+            None => top.and_then(|section| layout.section(section)).map(|area| (area, radius)),
+        };
 
         let Self {
             glass, buttons, icons, hover, media_hover, shown, foreground, time, status, ..
         } = self;
         let hovered = match *hover {
-            _ if held.is_some() => held.and_then(|i| layout.apps.get(i).copied()),
             Some(Target::Start) => Some(layout.start),
             Some(Target::Tray) => Some(layout.tray),
             Some(Target::QuickSettings) => Some(layout.quick),
@@ -298,75 +393,126 @@ impl Taskbar {
             // The widgets light up their own parts.
             Some(Target::Media | Target::Stats) | None => None,
         };
-        glass.lens(hovered, 8.0 * s, theme.hover);
+        match lifted {
+            Some((area, round)) => glass.hold(area, round, theme.hover),
+            None => glass.lens(hovered, 8.0 * s, theme.hover),
+        }
         glass.draw(|target| {
-            for &panel in &layout.panels {
-                draw_glass(target, panel, radius, theme, hairline)?;
-            }
-
-            start_glyph(target, layout.start, s, theme)?;
-            let glyphs = symbols(&renderer.dwrite, 15.0 * s)?;
-            text(target, "\u{E70E}", &glyphs, layout.tray, theme.text)?;
-            let half = layout.quick.w / 2.0;
-            let network = Bounds { x: layout.quick.x + 2.0 * s, w: half, ..layout.quick };
-            let sound = Bounds { x: layout.quick.x + half - 2.0 * s, w: half, ..layout.quick };
-            let link = link_glyph(status.0).to_string();
-            text(target, &link, &glyphs, network, theme.text)?;
-            let loud = volume_glyph(status.1.as_ref()).to_string();
-            text(target, &loud, &glyphs, sound, theme.text)?;
-
             let painter = Painter { target, renderer, theme, u: s };
             let Shown { latest, cover, .. } = shown;
-            if let (Some(area), Some(playing)) = (layout.media, &latest.playing) {
-                painter.media(area, playing, *media_hover, cover)?;
-            }
-            if let Some(area) = layout.stats {
-                painter.stats(area, latest, *hover == Some(Target::Stats))?;
-            }
-
-            for (button, area) in buttons.iter().zip(&layout.apps) {
-                let icon = icons.entry(button.key.clone()).or_insert_with(|| {
-                    let texture = (26.0 * s).ceil() as i32;
-                    button
-                        .icons
-                        .iter()
-                        .find_map(|source| icons::load(target, &renderer.wic, source, texture).ok())
-                });
-                let edge = (24.0 * s).min(area.w);
-                let spot = centred(*area, edge, edge);
-                match icon {
-                    Some(bitmap) => unsafe {
-                        target.DrawBitmap(
-                            &*bitmap,
-                            Some(&spot.rect()),
-                            1.0,
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                            None,
-                        );
-                    },
-                    None => draw_rim(target, spot, edge / 4.0, theme.accent, s * 2.0)?,
+            for (&section, &panel) in stacked.iter().zip(&panels) {
+                if Some(section) == top {
+                    // Hides what it is passing over.
+                    unsafe {
+                        target.PushAxisAlignedClip(&panel.rect(), D2D1_ANTIALIAS_MODE_ALIASED);
+                        target.Clear(None);
+                        target.PopAxisAlignedClip();
+                    }
                 }
-                if !button.windows.is_empty() {
-                    let front = button.windows.contains(foreground);
-                    let w = (if front { 16.0 } else { 6.0 } * s).min(area.w);
-                    let mark = Bounds {
-                        x: area.x + (area.w - w) / 2.0,
-                        y: area.y + area.h - 3.0 * s,
-                        w,
-                        h: 3.0 * s,
-                    };
-                    let color = if front { theme.accent } else { theme.subtle };
-                    fill(target, mark, 1.5 * s, color)?;
+                draw_glass(target, panel, radius, theme, hairline)?;
+                match section {
+                    Section::Media => {
+                        if let (Some(area), Some(playing)) = (layout.media, &latest.playing) {
+                            painter.media(area, playing, *media_hover, cover)?;
+                        }
+                    }
+                    Section::Stats => {
+                        if let Some(area) = layout.stats {
+                            painter.stats(area, latest, *hover == Some(Target::Stats))?;
+                        }
+                    }
+                    Section::System => {
+                        let glyphs = symbols(&renderer.dwrite, 15.0 * s)?;
+                        text(target, "\u{E70E}", &glyphs, layout.tray, theme.text)?;
+                        let half = layout.quick.w / 2.0;
+                        let network =
+                            Bounds { x: layout.quick.x + 2.0 * s, w: half, ..layout.quick };
+                        let sound =
+                            Bounds { x: layout.quick.x + half - 2.0 * s, w: half, ..layout.quick };
+                        let link = link_glyph(status.0).to_string();
+                        text(target, &link, &glyphs, network, theme.text)?;
+                        let loud = volume_glyph(status.1.as_ref()).to_string();
+                        text(target, &loud, &glyphs, sound, theme.text)?;
+
+                        let large =
+                            font(&renderer.dwrite, 13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+                        let small = font(&renderer.dwrite, 11.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
+                        let half = layout.clock.h / 2.0;
+                        let upper = Bounds { h: half, ..layout.clock };
+                        let lower = Bounds { y: layout.clock.y + half, h: half, ..layout.clock };
+                        text(target, &time.0, &large, upper, theme.text)?;
+                        text(target, &time.1, &small, lower, theme.subtle)?;
+                    }
+                    Section::Apps => {
+                        start_glyph(target, layout.start, s, theme)?;
+                        let mut apps: Vec<usize> =
+                            (0..buttons.len().min(layout.apps.len())).collect();
+                        apps.sort_by_key(|&at| Some(at) == top_app);
+                        for at in apps {
+                            let (button, area) = (&buttons[at], &layout.apps[at]);
+                            let edge = (24.0 * s).min(area.w);
+                            let spot = centred(*area, edge, edge);
+                            // Draws the first of `sources` that has a picture, or
+                            // an outline.
+                            let mut picture = |key: String, sources: &[String], spot: Bounds| {
+                                let icon = icons.entry(key).or_insert_with(|| {
+                                    let texture = (spot.w + 2.0 * s).ceil() as i32;
+                                    sources.iter().find_map(|source| {
+                                        icons::load(target, &renderer.wic, source, texture).ok()
+                                    })
+                                });
+                                match icon {
+                                    Some(bitmap) => unsafe {
+                                        target.DrawBitmap(
+                                            &*bitmap,
+                                            Some(&spot.rect()),
+                                            1.0,
+                                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                            None,
+                                        );
+                                        Ok(())
+                                    },
+                                    None => {
+                                        draw_rim(target, spot, spot.w / 4.0, theme.accent, s * 2.0)
+                                    }
+                                }
+                            };
+                            if button.members.is_empty() {
+                                picture(button.key.clone(), &button.icons, spot)?;
+                            } else {
+                                // A tile holding the group's first four icons.
+                                let frame = centred(*area, (30.0 * s).min(area.w), 30.0 * s);
+                                fill(target, frame, 8.0 * s, theme.hover)?;
+                                let small = (frame.w - 7.0 * s) / 2.0;
+                                for (nth, member) in button.members.iter().take(4).enumerate() {
+                                    let step = small + 2.0 * s;
+                                    let spot = Bounds {
+                                        x: frame.x + 2.5 * s + (nth % 2) as f32 * step,
+                                        y: frame.y + 2.5 * s + (nth / 2) as f32 * step,
+                                        w: small,
+                                        h: small,
+                                    };
+                                    let key = format!("{}|{}", button.key, member.path);
+                                    picture(key, std::slice::from_ref(&member.path), spot)?;
+                                }
+                            }
+                            if !button.windows.is_empty() {
+                                let front = button.windows.contains(foreground);
+                                let w = (if front { 16.0 } else { 6.0 } * s).min(area.w);
+                                let mark = Bounds {
+                                    x: area.x + (area.w - w) / 2.0,
+                                    y: area.y + area.h - 3.0 * s,
+                                    w,
+                                    h: 3.0 * s,
+                                };
+                                let color = if front { theme.accent } else { theme.subtle };
+                                fill(target, mark, 1.5 * s, color)?;
+                            }
+                        }
+                    }
                 }
             }
-
-            let large = font(&renderer.dwrite, 13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-            let small = font(&renderer.dwrite, 11.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let half = layout.clock.h / 2.0;
-            let top = Bounds { h: half, ..layout.clock };
-            let bottom = Bounds { y: layout.clock.y + half, h: half, ..layout.clock };
-            text(target, &time.0, &large, top, theme.text)?;
-            text(target, &time.1, &small, bottom, theme.subtle)
+            Ok(())
         })
     }
 
@@ -381,16 +527,17 @@ impl Taskbar {
             win::track_leave(self.glass.hwnd);
             self.tracking = true;
         }
-        self.glass.glow(Some((x, y)), self.unit(), theme);
         let slack = drag::SLACK * self.scale;
-        if let Some(held) = &mut self.drag {
-            if held.follow(x, y, slack) {
-                if self.carry(x) {
-                    self.render(renderer, theme)?;
-                }
-                return Ok(());
-            }
+        if self.drag.as_mut().is_some_and(|held| held.follow(x, y, slack)) {
+            // The light stays on what is carried, not on the glass under it.
+            self.glass.glow(None, self.unit(), theme);
+            self.carry(x);
+            // The next frame paints it, however often the mouse reports.
+            self.stale = true;
+            self.animate();
+            return Ok(());
         }
+        self.glass.glow(Some((x, y)), self.unit(), theme);
         let hover = self.layout().hit(x, y);
         let media = self.media_at(x, y);
         if hover != self.hover || media != self.media_hover {
@@ -401,56 +548,178 @@ impl Taskbar {
         Ok(())
     }
 
-    /// The button went down: perhaps the start of a drag.
+    /// The button went down: perhaps the start of a drag, of an app button or
+    /// else of the piece of the bar under the pointer.
     pub fn press(&mut self, x: f32, y: f32) {
-        let Some(button) = self.button_at(x, y) else { return };
-        self.drag = Some(Drag::new(button.key, x, y));
+        let held = match self.button_at(x, y) {
+            Some(button) => Held::App(button.key),
+            None => match self.layout().section_at(x, y) {
+                Some(section) => Held::Piece(section),
+                None => return,
+            },
+        };
+        let drawn = self.drawn();
+        let area = match &held {
+            Held::App(key) => {
+                let at = self.buttons.iter().position(|b| b.key == *key);
+                at.and_then(|at| drawn.apps.get(at).copied())
+            }
+            Held::Piece(section) => drawn.section(*section),
+        };
+        let Some(area) = area else { return };
+        self.grab = x - area.x;
+        self.drag = Some(Drag::new(held, x, y));
         unsafe { SetCapture(self.glass.hwnd) };
     }
 
-    /// Moves the dragged button under the pointer. Pinned buttons trade places
-    /// with pinned ones, and running ones with running ones. Returns whether
-    /// anything moved.
-    fn carry(&mut self, x: f32) -> bool {
-        let Some(held) = &self.drag else { return false };
-        let Some(from) = self.buttons.iter().position(|b| b.key == held.item) else {
-            return false;
-        };
-        // Pins come first.
-        let pinned = self.buttons.iter().take_while(|b| b.pin.is_some()).count();
-        let section = if from < pinned { 0..pinned } else { pinned..self.buttons.len() };
+    /// Where everything belongs: pieces on the bar, app buttons on their piece.
+    fn homes(&self) -> Vec<(Held, f32)> {
         let layout = self.layout();
-        let Some(slots) = layout.apps.get(section.clone()) else { return false };
-        let level = slots.first().map_or(0.0, |slot| slot.y + slot.h / 2.0);
-        let Some(to) = drag::nearest(slots, x, level).map(|at| section.start + at) else {
-            return false;
-        };
-        if to == from {
-            return false;
-        }
-        drag::shift(&mut self.buttons, from, to);
-        if from < pinned {
-            // The pinned buttons are the pins, one for one.
-            drag::shift(&mut self.pins, from, to);
-        }
-        true
+        let apps = layout.section(Section::Apps).unwrap_or_default();
+        let pieces = layout.sections.iter().zip(&layout.panels);
+        let pieces = pieces.map(|(&section, panel)| (Held::Piece(section), panel.x));
+        let buttons = self.buttons.iter().zip(&layout.apps);
+        let buttons =
+            buttons.map(|(button, area)| (Held::App(button.key.clone()), area.x - apps.x));
+        pieces.chain(buttons).collect()
     }
 
-    /// The button came up. After a drag, returns the order the pins are now
-    /// in; `None` means it was a click.
-    pub fn release(&mut self) -> Option<Vec<String>> {
+    /// Carries what is dragged along with the pointer. The others make room:
+    /// pinned buttons trade places with pinned ones, and running ones with
+    /// running ones; a piece of the bar goes among the other pieces.
+    fn carry(&mut self, x: f32) {
+        let Some(drag) = &self.drag else { return };
+        let held = drag.item.clone();
+        if self.lifted.as_ref() != Some(&held) {
+            self.lifted = Some(held.clone());
+            (self.hover, self.media_hover) = (None, None);
+        }
+        let before = self.homes();
+        let layout = self.layout();
+        // Where the held thing belongs, and where the pointer has it.
+        let (home, at) = match &held {
+            &Held::Piece(section) => {
+                let Some(piece) = layout.section(section) else { return };
+                let travel = (self.size.0 - piece.w).max(0.0);
+                let left = (x - self.grab).clamp(0.0, travel);
+                // How far along its travel it is, spread over the whole bar, so
+                // that at either end it has passed everything, however wide.
+                let passed = if travel > 0.0 { left * self.size.0 / travel } else { x };
+                self.order = layout.reorder(self.order, section, passed);
+                let home = self.layout().section(section).map_or(piece.x, |piece| piece.x);
+                (home, left)
+            }
+            Held::App(key) => {
+                let Some(from) = self.buttons.iter().position(|b| b.key == *key) else { return };
+                // Pins come first.
+                let pinned = self.buttons.iter().take_while(|b| b.pin.is_some()).count();
+                let group = if from < pinned { 0..pinned } else { pinned..self.buttons.len() };
+                let Some(slots) = layout.apps.get(group.clone()) else { return };
+                let (Some(first), Some(last)) = (slots.first(), slots.last()) else { return };
+                let left = (x - self.grab).clamp(first.x, last.x);
+                let level = first.y + first.h / 2.0;
+                let to = drag::nearest(slots, left + first.w / 2.0, level);
+                let to = to.map_or(from, |at| group.start + at);
+                if to != from {
+                    drag::shift(&mut self.buttons, from, to);
+                    if from < pinned {
+                        // The pinned buttons are the pins, one for one.
+                        drag::shift(&mut self.pins, from, to);
+                    }
+                }
+                (self.layout().apps.get(to).map_or(left, |area| area.x), left)
+            }
+        };
+        self.glide_from(&before);
+        let mut slide = resting();
+        slide.value = at - home;
+        self.slides.insert(held, slide);
+    }
+
+    /// Has whatever now belongs somewhere else than `before` glide there.
+    fn glide_from(&mut self, before: &[(Held, f32)]) {
+        if !animations() {
+            return;
+        }
+        for (what, home) in self.homes() {
+            let Some(was) = before.iter().find(|(known, _)| *known == what) else { continue };
+            if was.1 != home {
+                self.slides.entry(what).or_insert_with(resting).value += was.1 - home;
+            }
+        }
+    }
+
+    /// The button came up. After a drag, returns what is now to be saved;
+    /// `None` means it was a click.
+    pub fn release(&mut self) -> Option<Moved> {
         let held = self.drag.take()?;
         let _ = unsafe { ReleaseCapture() };
         if held.moving {
             // Let go outside the window, this reports the pointer gone at once.
             win::track_leave(self.glass.hwnd);
+            // It glides home from where it was let go.
+            if !animations() {
+                self.stop_gliding();
+            }
+            self.stale = true;
+            self.animate();
         }
-        held.moving.then(|| self.pins.iter().map(|pin| pin.path.clone()).collect())
+        held.moving.then(|| match held.item {
+            Held::App(_) => Moved::Pins(self.pins.iter().map(|pin| pin.path.clone()).collect()),
+            Held::Piece(_) => Moved::Pieces(self.order),
+        })
     }
 
     /// Something else took the mouse. Returns whether a drag was under way.
     pub fn cancel_drag(&mut self) -> bool {
-        self.drag.take().is_some_and(|held| held.moving)
+        let dragged = self.drag.take().is_some_and(|held| held.moving);
+        if dragged {
+            self.stop_gliding();
+        }
+        dragged
+    }
+
+    fn animate(&mut self) {
+        if self.frames.is_none() {
+            self.ticked = Instant::now();
+            self.frames = Some(Frames::start(self.glass.hwnd, GLIDE_TIMER));
+        }
+    }
+
+    /// Puts everything in its place at once.
+    fn stop_gliding(&mut self) {
+        self.slides.clear();
+        self.lifted = None;
+        self.frames = None;
+    }
+
+    /// A frame has been shown: moves on what is gliding and paints it.
+    pub fn timer(&mut self, id: usize, renderer: &Renderer, theme: &Theme) -> Result<()> {
+        let (GLIDE_TIMER, Some(frames)) = (id, &self.frames) else {
+            return Ok(());
+        };
+        frames.taken();
+        let now = Instant::now();
+        let passed = (now - std::mem::replace(&mut self.ticked, now)).as_secs_f32();
+        let carried = self.drag.as_ref().filter(|drag| drag.moving).map(|drag| &drag.item);
+        let mut stepped = false;
+        self.slides.retain(|what, slide| {
+            if carried == Some(what) {
+                return true;
+            }
+            stepped = true;
+            // Within half a pixel it is there.
+            slide.step(passed) && slide.value.abs() >= 0.5
+        });
+        // A drag holding still keeps the ticks, which then paint nothing.
+        let settled = carried.is_none() && self.slides.is_empty();
+        if settled {
+            self.stop_gliding();
+        }
+        if std::mem::take(&mut self.stale) || stepped || settled {
+            self.render(renderer, theme)?;
+        }
+        Ok(())
     }
 
     pub fn pointer_left(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
@@ -474,6 +743,9 @@ impl Taskbar {
             Some(Target::Clock) => windows_list::windows_key('n'),
             Some(Target::App(index)) => {
                 let Some(button) = self.buttons.get(index) else { return Click::Done };
+                if !button.members.is_empty() {
+                    return Click::Group(index);
+                }
                 // Read now: the poll may be half a second old.
                 match click_action(&button.windows, windows_list::foreground()) {
                     Action::Launch => dock::open(&button.launch),
@@ -485,13 +757,41 @@ impl Taskbar {
         }
         Click::Done
     }
-    /// Where on the screen a panel for the caret or the symbols is centred.
+    /// Where on the screen a panel for the caret, the symbols or a group is
+    /// centred.
     pub fn above(&self, what: Click) -> i32 {
         let layout = self.layout();
-        let area = if what == Click::Tray { layout.tray } else { layout.quick };
+        let area = match what {
+            Click::Tray => layout.tray,
+            Click::Group(at) => layout.apps.get(at).copied().unwrap_or(layout.start),
+            _ => layout.quick,
+        };
         let mut window = RECT::default();
         let _ = unsafe { GetWindowRect(self.glass.hwnd, &mut window) };
         window.left + (area.x + area.w / 2.0) as i32
+    }
+
+    /// Where on the screen the piece with Start and the apps is, from its left
+    /// edge to its right.
+    pub fn start_piece(&self) -> (i32, i32) {
+        let piece = self.layout().section(Section::Apps).unwrap_or_default();
+        let mut window = RECT::default();
+        let _ = unsafe { GetWindowRect(self.glass.hwnd, &mut window) };
+        (window.left + piece.x as i32, window.left + (piece.x + piece.w) as i32)
+    }
+
+    /// The name and apps of the group whose button is at `at`, each with the
+    /// windows it has open now.
+    pub fn group(&mut self, at: usize) -> Option<(String, Vec<Entry>)> {
+        let button = self.buttons.get(at)?;
+        let name = config::group_pin(button.pin.as_deref()?)?.to_string();
+        let held = arrange(&button.members, &self.windows.read(), &[]);
+        let entries = button.members.iter().zip(held).map(|(member, found)| Entry {
+            name: apps::label(&member.path),
+            path: member.path.clone(),
+            windows: found.windows,
+        });
+        Some((name, entries.collect()))
     }
 
     /// The app button under the pointer, if any.
@@ -505,6 +805,12 @@ impl Taskbar {
 
 fn centred(area: Bounds, w: f32, h: f32) -> Bounds {
     Bounds { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h) / 2.0, w, h }
+}
+
+/// Something in its place, ready to be moved out of it and glide back:
+/// briskly, and without overshooting.
+fn resting() -> Spring {
+    Spring::new(0.0, 520.0, 46.0)
 }
 
 /// A three-by-three grid of dots.
@@ -522,6 +828,28 @@ fn start_glyph(target: &ID2D1RenderTarget, area: Bounds, s: f32, theme: &Theme) 
         }
     }
     Ok(())
+}
+
+/// The pins that are still there: programs and files, and the groups with an
+/// app left in them.
+fn pins(config: &Config) -> Vec<Pin> {
+    let claiming = |path: String| Pin { exe: apps::target(&path), path, members: Vec::new() };
+    let groups = config::gather(&config.groups);
+    let mut pins: Vec<Pin> = Vec::new();
+    for raw in &config.pins {
+        let Some(name) = config::group_pin(raw) else {
+            pins.extend(apps::present([raw]).into_iter().map(claiming));
+            continue;
+        };
+        let held = groups.iter().find(|(known, _)| known == name);
+        let held = held.map(|(_, paths)| apps::present(paths)).unwrap_or_default();
+        // Two buttons of one name would move as one.
+        if !held.is_empty() && !pins.iter().any(|pin| pin.path == *raw) {
+            let members = held.into_iter().map(claiming).collect();
+            pins.push(Pin { path: raw.clone(), exe: None, members });
+        }
+    }
+    pins
 }
 
 fn explorer() -> isize {
@@ -546,7 +874,7 @@ mod tests {
         let mut bar = Taskbar::new(testing::renderer()).unwrap();
         bar.size = (1400.0, 48.0);
         bar.pins = ["C:\\a.exe", "C:\\b.exe"]
-            .map(|path| Pin { path: path.into(), exe: None })
+            .map(|path| Pin { path: path.into(), exe: None, members: Vec::new() })
             .into();
         let window = |id, exe: &str| OpenWindow { id, exe: exe.into(), app_id: None };
         let open = [window(1, "C:\\c.exe"), window(2, "C:\\d.exe")];
@@ -625,7 +953,8 @@ mod tests {
         // Towards the last running app: only as far as the last pin.
         drag(&mut bar, 0, 3);
         assert_eq!(keys(&bar), ["c:\\b.exe", "c:\\a.exe", "c:\\c.exe", "c:\\d.exe"]);
-        assert_eq!(bar.release(), Some(vec!["C:\\b.exe".into(), "C:\\a.exe".into()]));
+        let moved = Moved::Pins(vec!["C:\\b.exe".into(), "C:\\a.exe".into()]);
+        assert_eq!(bar.release(), Some(moved));
     }
 
     #[test]
@@ -633,7 +962,109 @@ mod tests {
         let mut bar = bar();
         drag(&mut bar, 3, 0);
         assert_eq!(keys(&bar), ["c:\\a.exe", "c:\\b.exe", "c:\\d.exe", "c:\\c.exe"]);
-        assert_eq!(bar.release(), Some(vec!["C:\\a.exe".into(), "C:\\b.exe".into()]));
+        let moved = Moved::Pins(vec!["C:\\a.exe".into(), "C:\\b.exe".into()]);
+        assert_eq!(bar.release(), Some(moved));
+    }
+
+    #[test]
+    fn a_dragged_piece_changes_places_and_is_saved() {
+        let theme = crate::theme::current(&Config::default());
+        let mut bar = bar();
+        let layout = bar.layout();
+        // Taken by the clock and carried to the left edge.
+        let (x, y) = middle(layout.clock);
+        bar.press(x, y);
+        bar.pointer_moved(2.0, y, testing::renderer(), &theme).unwrap();
+        assert_eq!(bar.layout().sections, [Section::System, Section::Apps]);
+        let order = [Section::System, Section::Media, Section::Stats, Section::Apps];
+        assert_eq!(bar.release(), Some(Moved::Pieces(order)));
+        // Start takes its piece along, and a plain press on it is still a click.
+        let (x, y) = middle(bar.layout().start);
+        bar.press(x, y);
+        assert_eq!(bar.release(), None);
+        bar.press(x, y);
+        bar.pointer_moved(0.0, y, testing::renderer(), &theme).unwrap();
+        assert_eq!(bar.layout().sections, [Section::Apps, Section::System]);
+        assert!(bar.cancel_drag());
+    }
+
+    #[test]
+    fn what_is_carried_follows_the_pointer_and_the_rest_glide() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut bar = bar();
+        let home = bar.layout();
+        let (x, y) = middle(home.clock);
+        bar.press(x, y);
+        // A little way: nothing changes places, but the piece comes along.
+        bar.pointer_moved(x - 20.0, y, renderer, &theme).unwrap();
+        let system = |layout: &BarLayout| layout.section(Section::System).unwrap().x;
+        assert_eq!(system(&bar.drawn()), system(&home) - 20.0);
+        assert_eq!(bar.drawn().clock.x, home.clock.x - 20.0);
+
+        // Past the apps, which are still drawn where they were.
+        bar.pointer_moved(2.0, y, renderer, &theme).unwrap();
+        assert_eq!(system(&bar.drawn()), 0.0);
+        assert_eq!(bar.layout().sections, [Section::System, Section::Apps]);
+        assert!(bar.release().is_some());
+        let mut ticks = 0;
+        while bar.frames.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bar.timer(GLIDE_TIMER, renderer, &theme).unwrap();
+            ticks += 1;
+            assert!(ticks < 500, "never came to rest");
+        }
+        assert!(bar.slides.is_empty() && bar.lifted.is_none());
+        assert_eq!(bar.drawn().panels, bar.layout().panels);
+    }
+
+    #[test]
+    fn a_carried_app_leaves_its_neighbour_to_glide() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut bar = bar();
+        let home = bar.layout();
+        drag(&mut bar, 0, 1);
+        let drawn = bar.drawn();
+        // Traded places: the carried one is under the pointer, at the other's
+        // slot, and the other starts from where it was.
+        assert_eq!(drawn.apps[1].x, home.apps[1].x);
+        if animations() {
+            assert_eq!(drawn.apps[0].x, home.apps[1].x);
+        }
+        // A frame later it has moved on towards its new place.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        bar.timer(GLIDE_TIMER, renderer, &theme).unwrap();
+        assert!(bar.drawn().apps[0].x < home.apps[1].x);
+        assert!(bar.cancel_drag());
+        assert_eq!(bar.drawn().apps, bar.layout().apps);
+    }
+
+    #[test]
+    fn a_group_is_pinned_while_it_has_an_app() {
+        testing::com();
+        let folder = testing::Folder::new();
+        let tool = folder.file("tool.exe", "");
+        let config = Config {
+            pins: vec!["group:Work".into(), "group:Gone".into(), "group:Work".into()],
+            groups: vec![("Work".into(), tool.clone()), ("Work".into(), "C:\\no.exe".into())],
+            ..Config::default()
+        };
+        let found = pins(&config);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "group:Work");
+        let members: Vec<&str> = found[0].members.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(members, [tool.as_str()]);
+    }
+
+    #[test]
+    fn a_pinned_group_asks_for_its_panel() {
+        let mut bar = bar();
+        let member = Pin { path: "C:\\c.exe".into(), exe: None, members: Vec::new() };
+        bar.pins.push(Pin { path: "group:Work".into(), exe: None, members: vec![member] });
+        bar.buttons = arrange(&bar.pins, &[], &[]);
+        let (x, y) = middle(bar.layout().apps[2]);
+        assert_eq!(bar.click(x, y), Click::Group(2));
     }
 
     #[test]
@@ -676,8 +1107,21 @@ mod tests {
         bar.size = (1500.0, 48.0);
         let apps = ["explorer.exe", "System32\\notepad.exe", "System32\\cmd.exe"];
         bar.pins = apps
-            .map(|file| Pin { path: format!("C:\\Windows\\{file}"), exe: None })
+            .map(|file| Pin {
+                path: format!("C:\\Windows\\{file}"),
+                exe: None,
+                members: Vec::new(),
+            })
             .into();
+        let member = |file: &str| Pin {
+            path: format!("C:\\Windows\\{file}"),
+            exe: None,
+            members: Vec::new(),
+        };
+        bar.pins.push(Pin {
+            members: vec![member("regedit.exe"), member("System32\\mspaint.exe"), member("hh.exe")],
+            ..member("group:Tools")
+        });
         let open = [OpenWindow { id: 1, exe: "C:\\Windows\\explorer.exe".into(), app_id: None }];
         bar.buttons = arrange(&bar.pins, &open, &[]);
         bar.foreground = 1;

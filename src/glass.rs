@@ -365,6 +365,12 @@ impl Glass {
         let _ = self.slide(area, radius, color);
     }
 
+    /// The same without the glide, for what the pointer is carrying.
+    pub fn hold(&self, area: Bounds, radius: f32, color: D2D1_COLOR_F) {
+        self.lens.shown.set(false);
+        self.lens(Some(area), radius, color);
+    }
+
     fn slide(&self, area: Option<Bounds>, radius: f32, color: D2D1_COLOR_F) -> Result<()> {
         let Lens { node, clip, brush, shown } = &self.lens;
         let Some(area) = area else {

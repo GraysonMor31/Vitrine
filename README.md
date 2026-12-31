@@ -125,9 +125,13 @@ Turn it on with **Use Vitrine taskbar** in the right-click menu or the settings.
   (background apps, network and sound, and the clock) on the right, and the
   player and figures on their own. Start opens Vitrine's menu; the clock opens
   Windows' notifications.
+- **Drag a piece to move it** past the others. What is before the apps gathers
+  at the left and what is after them at the right. Take the apps' piece by the
+  Start button, and the others anywhere. **Reset section order**, on the bar's
+  right-click menu, puts them back.
 - Start and the apps sit in the middle, like a Mac, or at the left, like classic
   Windows; the Start menu opens above them either way. With the apps in the
-  middle, the player and figures sit on the left.
+  middle, the player and figures sit on the left until you move them.
 - **Taskbar size** in the settings makes the whole bar smaller or larger.
 - Drag an app to move it. Pinned apps move among themselves and keep the order;
   running ones move among themselves until they close.
@@ -228,12 +232,19 @@ Click a folder to open it. Its heading, Backspace or Escape goes back.
 Right-click a folder to rename or delete it. Deleting a group, or removing its
 last app, uninstalls nothing. Grouped apps stay in "All apps" too.
 
+**Pin to taskbar** on a folder's menu gives the group a button of its own,
+showing its first four apps. Click it for a panel of them: click one to open it,
+or to bring it forward if it is running (marked with a line). The button drags
+among the other pins. Pinned groups are on the taskbar only, not the dock.
+
 Both are plain lines in the settings, shown in the order they are written, and
 you can also edit them by hand:
 
 ```text
 pin = %USERPROFILE%\Downloads
+pin = group:Games
 group = Games | shell:AppsFolder\Valve.Steam
+taskbar_order = system, apps, media, stats
 ```
 
 ## Figures and player
@@ -303,6 +314,7 @@ use.
 | `glass.rs`, `effect.rs`, `draw.rs` | The reusable glass panel, its backdrop effect and drawing helpers |
 | `frames.rs` | Pacing animations by the screen's frames |
 | `dock.rs`, `island.rs`, `taskbar.rs`, `start.rs` | The panels |
+| `folder.rs` | A pinned group's panel |
 | `menu.rs`, `settings.rs` | The right-click menu and the settings window |
 | `feed.rs`, `stats.rs`, `media.rs` | Reading the figures and what is playing, on a background thread |
 | `widgets.rs` | Drawing them on the bars |

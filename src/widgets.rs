@@ -116,6 +116,8 @@ pub enum Click {
     Tray,
     /// The network and sound symbols.
     Quick,
+    /// A pinned group, by its place among the buttons.
+    Group(usize),
 }
 
 /// What a bar's widgets are showing.
