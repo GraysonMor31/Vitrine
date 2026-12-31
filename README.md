@@ -176,6 +176,9 @@ too, and the order is the same everywhere. "All apps" stays by name.
 
 Right-click an app for its menu:
 
+- **Run as administrator**, after Windows' own permission prompt.
+- **Uninstall**, which hands over to Windows as its Start menu would. Both are
+  listed only where Windows offers them for that app.
 - **Pin to taskbar** or **Unpin from taskbar**. There is one list of pins, so
   this also changes the menu's Pinned grid and the dock.
 - **Groups**, then **New group**: type a name and press Enter. The same submenu
