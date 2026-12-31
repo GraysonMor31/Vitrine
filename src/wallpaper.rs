@@ -21,6 +21,8 @@ const MOST: usize = 300;
 const EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "bmp", "gif", "webp", "heic"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// "Fit" is what Windows calls that one.
+#[allow(clippy::enum_variant_names)]
 pub enum Fit {
     #[default]
     Fill,

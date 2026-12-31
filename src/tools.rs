@@ -1439,7 +1439,7 @@ mod tests {
     fn losing_the_keyboard_closes_an_open_tab_only() {
         let folder = Folder::new();
         // A window that certainly does not have the keyboard.
-        let mut tools = Tools::new(HWND(1 as *mut _), folder.path().to_path_buf());
+        let mut tools = Tools::new(HWND(std::ptr::dangling_mut()), folder.path().to_path_buf());
         tools.configure(&Config::default());
         assert!(!tools.dismiss());
         tools.open(Tab::Notes);

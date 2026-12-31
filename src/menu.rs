@@ -28,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
-use crate::draw::{fade, fill, font, single_line, text, text_width};
-use crate::glass::{draw_rim, Bounds, Glass, Renderer};
+use crate::draw::{fade, fill, font, single_line, symbols, text, text_width};
+use crate::glass::{draw_glass, Bounds, Glass, Renderer};
 use crate::layout::{place_menu, place_submenu, MenuLayout};
 use crate::theme::Theme;
 
@@ -71,6 +71,32 @@ impl MenuItem {
             Self::Separator => "",
         }
     }
+}
+
+/// The symbol before an entry, so that it can be found without reading them all.
+fn symbol(item: &MenuItem) -> Option<&'static str> {
+    let id = match item {
+        MenuItem::Entry { checked: true, .. } => return Some("\u{E73E}"),
+        MenuItem::Entry { id, .. } => *id,
+        MenuItem::Submenu { .. } => return Some("\u{E8B7}"),
+        MenuItem::Separator => return None,
+    };
+    Some(match id {
+        SETTINGS => "\u{E713}",
+        QUIT => "\u{E7E8}",
+        NEW_WINDOW => "\u{E8A7}",
+        CLOSE_WINDOWS => "\u{E8BB}",
+        PIN => "\u{E718}",
+        UNPIN => "\u{E77A}",
+        NEW_GROUP => "\u{E8F4}",
+        REMOVE_FROM_GROUP => "\u{E738}",
+        RENAME_GROUP => "\u{E8AC}",
+        DELETE_GROUP | UNINSTALL => "\u{E74D}",
+        RUN_AS_ADMIN => "\u{E7EF}",
+        END_TASK => "\u{E71A}",
+        GROUP.. => "\u{E8B7}",
+        _ => return None,
+    })
 }
 
 const TIMER: usize = 1;
@@ -147,6 +173,7 @@ impl<'a> Panel<'a> {
         let panel = Self { glass, items, layout, frame, scale, hover: None };
         panel.render(renderer, theme)?;
         let _ = unsafe { ShowWindow(panel.glass.hwnd, SW_SHOWNOACTIVATE) };
+        panel.glass.enter(6.0 * scale, 120);
         Ok(panel)
     }
 
@@ -169,6 +196,12 @@ impl<'a> Panel<'a> {
         Ok(())
     }
 
+    /// The glow under a pointer at a screen point.
+    fn light(&mut self, point: POINT, theme: &Theme) {
+        let at = (point.x as f32 - self.frame.x, point.y as f32 - self.frame.y);
+        self.glass.glow(Some(at), self.scale, theme);
+    }
+
     fn step(&self, down: bool) -> Option<usize> {
         next_row(self.items, self.hover, down)
     }
@@ -177,11 +210,12 @@ impl<'a> Panel<'a> {
         let s = self.scale;
         let panel = Bounds { x: 0.0, y: 0.0, w: self.frame.w, h: self.frame.h };
         let style = label_style(renderer, s)?;
-        let mark = font(&renderer.dwrite, 13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let mark = symbols(&renderer.dwrite, 13.0 * s)?;
+        let lit = self.hover.and_then(|at| self.layout.rows.get(at).copied());
+        self.glass.lens(lit, 6.0 * s, theme.hover);
         self.glass.draw(|target| {
-            draw_rim(target, panel, 10.0 * s, theme.rim, s.max(1.0))?;
-            for (at, (item, row)) in self.items.iter().zip(&self.layout.rows).enumerate() {
-                let row = *row;
+            draw_glass(target, panel, 10.0 * s, theme, s.max(1.0))?;
+            for (item, &row) in self.items.iter().zip(&self.layout.rows) {
                 if let MenuItem::Separator = item {
                     let line = Bounds {
                         x: row.x + 8.0 * s,
@@ -192,25 +226,17 @@ impl<'a> Panel<'a> {
                     fill(target, line, 0.0, fade(theme.subtle, 0.35))?;
                     continue;
                 }
-                if self.hover == Some(at) {
-                    fill(target, row, 6.0 * s, theme.hover)?;
-                    let bar = Bounds {
-                        x: row.x,
-                        y: row.y + 9.0 * s,
-                        w: 3.0 * s,
-                        h: row.h - 18.0 * s,
-                    };
-                    fill(target, bar, 1.5 * s, theme.accent)?;
-                }
-                let words = Bounds { x: row.x + 30.0 * s, w: row.w - 54.0 * s, ..row };
+                let words = Bounds { x: row.x + 34.0 * s, w: row.w - 56.0 * s, ..row };
                 text(target, item.label(), &style, words, theme.text)?;
-                if let MenuItem::Entry { checked: true, .. } = item {
-                    let spot = Bounds { x: row.x + 6.0 * s, w: 20.0 * s, ..row };
-                    text(target, "\u{2713}", &mark, spot, theme.accent)?;
+                if let Some(glyph) = symbol(item) {
+                    let on = matches!(item, MenuItem::Entry { checked: true, .. });
+                    let color = if on { theme.accent } else { theme.subtle };
+                    let spot = Bounds { x: row.x + 8.0 * s, w: 18.0 * s, ..row };
+                    text(target, glyph, &mark, spot, color)?;
                 }
                 if let MenuItem::Submenu { .. } = item {
                     let spot = Bounds { x: row.x + row.w - 24.0 * s, w: 20.0 * s, ..row };
-                    text(target, "\u{203a}", &mark, spot, theme.subtle)?;
+                    text(target, "\u{E76C}", &mark, spot, theme.subtle)?;
                 }
             }
             Ok(())
@@ -270,7 +296,9 @@ impl<'a> Menu<'a, '_> {
 
     fn pointer(&mut self, point: POINT) -> Result<()> {
         let (renderer, theme) = (self.renderer, self.theme);
+        self.root.light(point, theme);
         if let Some((at, sub)) = &mut self.sub {
+            sub.light(point, theme);
             if sub.contains(point) {
                 let at = *at;
                 sub.set_hover(sub.row_at(point), renderer, theme)?;
@@ -450,6 +478,35 @@ mod tests {
             MenuItem::checked(TASKBAR, "Use Vitrine taskbar", true),
             MenuItem::Submenu { label: "Groups".into(), items: Vec::new() },
         ]
+    }
+
+    #[test]
+    #[ignore = "saves pictures to target/look"]
+    fn look() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&crate::config::Config::default());
+        let items = vec![
+            MenuItem::entry(NEW_WINDOW, "New window"),
+            MenuItem::entry(PIN, "Pin to taskbar"),
+            MenuItem::Separator,
+            MenuItem::entry(CLOSE_WINDOWS, "Close all windows"),
+            MenuItem::entry(END_TASK, "End task"),
+        ];
+        let separators: Vec<bool> =
+            items.iter().map(|item| matches!(item, MenuItem::Separator)).collect();
+        let layout = MenuLayout::new(&separators, 120.0, 1.0);
+        let size = (layout.width, layout.height);
+        let panel = Panel {
+            glass: Glass::new(renderer, w!("Vitrine Menu")).unwrap(),
+            items: &items,
+            layout,
+            frame: Bounds { x: 0.0, y: 0.0, w: size.0, h: size.1 },
+            scale: 1.0,
+            hover: Some(1),
+        };
+        testing::look("menu", size, theme.solid_tint(217), 10.0, || {
+            panel.render(renderer, &theme).unwrap();
+        });
     }
 
     #[test]

@@ -358,9 +358,8 @@ impl App {
             WM_MOUSEMOVE => settings.pointer_moved(x, y, config),
             WM_MOUSELEAVE => settings.pointer_left(),
             WM_CAPTURECHANGED => settings.drag_lost(),
-            // The high word is signed, in units of 120 to a notch.
             WM_MOUSEWHEEL => {
-                let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+                let notches = win::wheel_notches(wparam);
                 settings.wheel(notches, config)
             }
             _ => Request::Stay,
@@ -512,9 +511,8 @@ impl App {
                 island.capture_lost();
                 None
             }
-            // The high word is signed, in units of 120 to a notch.
             WM_MOUSEWHEEL => {
-                let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+                let notches = win::wheel_notches(wparam);
                 island.wheel(notches, renderer, theme)?;
                 None
             }
@@ -541,8 +539,7 @@ impl App {
             WM_CAPTURECHANGED => start.cancel_drag(renderer, theme)?,
             WM_CHAR => start.character(wparam as u16, renderer, theme)?,
             WM_MOUSEWHEEL => {
-                // The high word is signed, in units of 120 to a notch.
-                let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+                let notches = win::wheel_notches(wparam);
                 start.wheel(notches, renderer, theme)?;
             }
             WM_MOUSEMOVE => start.pointer_moved(x, y, renderer, theme)?,
@@ -747,14 +744,9 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
     let processes = button.as_ref().map_or_else(Vec::new, |button| {
         windows_list::processes(&button.windows, button.app_id.as_deref())
     });
+    // An app's menu is about that app; Vitrine's own is on the rest of the bar.
     if let Some(button) = &button {
         items.push(MenuItem::entry(menu::NEW_WINDOW, "New window"));
-        if !button.windows.is_empty() {
-            items.push(MenuItem::entry(menu::CLOSE_WINDOWS, "Close all windows"));
-        }
-        if !processes.is_empty() {
-            items.push(MenuItem::entry(menu::END_TASK, "End task"));
-        }
         if button.pin.is_some() {
             items.push(MenuItem::entry(menu::UNPIN, "Unpin from taskbar"));
         } else {
@@ -764,14 +756,23 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
                 items.push(MenuItem::entry(menu::PIN, "Pin to taskbar"));
             }
         }
-        items.push(MenuItem::Separator);
+        if !button.windows.is_empty() || !processes.is_empty() {
+            items.push(MenuItem::Separator);
+        }
+        if !button.windows.is_empty() {
+            items.push(MenuItem::entry(menu::CLOSE_WINDOWS, "Close all windows"));
+        }
+        if !processes.is_empty() {
+            items.push(MenuItem::entry(menu::END_TASK, "End task"));
+        }
+    } else {
+        items.extend([
+            MenuItem::checked(menu::TASKBAR, "Use Vitrine taskbar", taskbar),
+            MenuItem::entry(menu::SETTINGS, "Settings"),
+            MenuItem::Separator,
+            MenuItem::entry(menu::QUIT, "Quit Vitrine"),
+        ]);
     }
-    items.extend([
-        MenuItem::checked(menu::TASKBAR, "Use Vitrine taskbar", taskbar),
-        MenuItem::entry(menu::SETTINGS, "Settings"),
-        MenuItem::Separator,
-        MenuItem::entry(menu::QUIT, "Quit Vitrine"),
-    ]);
 
     match popup(owner, &items) {
         menu::PIN => {
@@ -1276,9 +1277,8 @@ fn quick_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Opt
             with(|app| app.quick.pointer_left(&app.renderer, &app.theme));
             None
         }
-        // The high word is signed, in units of 120 to a notch.
         WM_MOUSEWHEEL => {
-            let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+            let notches = win::wheel_notches(wparam);
             with(|app| app.quick.wheel(notches, &app.renderer, &app.theme));
             None
         }

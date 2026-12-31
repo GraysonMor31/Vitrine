@@ -126,6 +126,19 @@ impl Media {
     }
 }
 
+fn bytes(picture: IRandomAccessStreamReference) -> Result<Vec<u8>> {
+    let stream = picture.OpenReadAsync()?.join()?;
+    let size = stream.Size()?;
+    if size == 0 || size > ART_LIMIT {
+        return Err(windows::core::Error::empty());
+    }
+    let reader = DataReader::CreateDataReader(&stream)?;
+    let loaded = reader.LoadAsync(size as u32)?.join()?;
+    let mut bytes = vec![0; loaded as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -170,17 +183,4 @@ mod tests {
             None => println!("nothing is playing"),
         }
     }
-}
-
-fn bytes(picture: IRandomAccessStreamReference) -> Result<Vec<u8>> {
-    let stream = picture.OpenReadAsync()?.join()?;
-    let size = stream.Size()?;
-    if size == 0 || size > ART_LIMIT {
-        return Err(windows::core::Error::empty());
-    }
-    let reader = DataReader::CreateDataReader(&stream)?;
-    let loaded = reader.LoadAsync(size as u32)?.join()?;
-    let mut bytes = vec![0; loaded as usize];
-    reader.ReadBytes(&mut bytes)?;
-    Ok(bytes)
 }

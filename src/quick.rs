@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer,
 
 use crate::draw::{fade, fill, font, single_line, symbols, text, text_width};
 use crate::flyout::Flyout;
-use crate::glass::{draw_rim, Bounds, Renderer};
+use crate::glass::{draw_glass, Bounds, Renderer};
 use crate::network::{self, Link, Wireless};
 use crate::radios::{self, Kind};
 use crate::sound::{self, AppVolume, Device, Flow, Volume};
@@ -38,6 +38,8 @@ const MARK: f32 = 36.0;
 /// The part of a slider's row that opens more.
 const MORE: f32 = 32.0;
 const PERCENT: f32 = 40.0;
+/// The room for an app's name beside its slider.
+const NAME: f32 = 104.0;
 /// More wireless networks than this are left to Windows' list.
 const NETWORKS: usize = 8;
 
@@ -124,6 +126,8 @@ struct Tile {
 struct Entry {
     glyph: Option<char>,
     label: String,
+    /// A second, quieter line under the label. Empty for most.
+    under: String,
     detail: String,
     checked: bool,
     act: Option<Act>,
@@ -135,11 +139,23 @@ impl Entry {
         Row::Entry(Self {
             glyph: Some(glyph),
             label: label.into(),
+            under: String::new(),
             detail: String::new(),
             checked: false,
             act: Some(act),
         })
     }
+}
+
+/// Splits a device's full name into what it is and whose it is: "Speakers
+/// (2- Maker Headset)" reads as "Speakers" over "Maker Headset".
+fn split_device(name: &str) -> (&str, &str) {
+    let Some((what, whose)) = name.strip_suffix(')').and_then(|name| name.split_once(" (")) else {
+        return (name, "");
+    };
+    // Windows numbers devices of one make: "2- ".
+    let numbered = whose.split_once("- ").filter(|(n, _)| n.parse::<u32>().is_ok());
+    (what, numbered.map_or(whose, |(_, rest)| rest))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,27 +169,31 @@ struct Slider {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    /// The top of a page other than the first, which leads back.
-    Header(&'static str),
+    /// The top of a page other than the first, which leads back, with the
+    /// Windows settings page it stands in for.
+    Header(&'static str, Option<Act>),
     Heading(&'static str),
     Tiles(Vec<Tile>),
     Entry(Entry),
     Slider(Slider),
     Note(&'static str),
     Line,
+    /// The bottom of the first page: a cog at its end.
+    Footer(Act),
 }
 
 impl Row {
     fn height(&self) -> f32 {
         match self {
-            Self::Header(_) => 40.0,
+            Self::Header(..) => 40.0,
             Self::Heading(_) => 26.0,
             Self::Tiles(_) => 66.0,
-            Self::Entry(_) => 36.0,
-            Self::Slider(slider) if slider.name.is_empty() => 40.0,
-            Self::Slider(_) => 50.0,
+            Self::Entry(entry) if entry.under.is_empty() => 36.0,
+            Self::Entry(_) => 48.0,
+            Self::Slider(_) => 40.0,
             Self::Note(_) => 42.0,
             Self::Line => 9.0,
+            Self::Footer(_) => 32.0,
         }
     }
 }
@@ -237,8 +257,7 @@ fn main_rows(state: &State) -> Vec<Row> {
         })),
         None => rows.push(Row::Note("No sound device")),
     }
-    rows.push(Row::Line);
-    rows.push(Entry::row(SETTINGS, "All quick settings", Act::QuickSettings));
+    rows.push(Row::Footer(Act::QuickSettings));
     rows
 }
 
@@ -252,6 +271,7 @@ fn connection(state: &State, act: Option<Act>) -> Row {
     Row::Entry(Entry {
         glyph: Some(link_glyph(state.link)),
         label: label.into(),
+        under: String::new(),
         detail: state.network.clone().unwrap_or_default(),
         checked: false,
         act,
@@ -259,7 +279,8 @@ fn connection(state: &State, act: Option<Act>) -> Row {
 }
 
 fn network_rows(state: &State) -> Vec<Row> {
-    let mut rows = vec![Row::Header("Network"), connection(state, None)];
+    let settings = Act::Settings("ms-settings:network-status");
+    let mut rows = vec![Row::Header("Network", Some(settings)), connection(state, None)];
     match &state.wireless {
         Wireless::Absent => {}
         _ if state.radios.wireless == Some(false) => {
@@ -290,6 +311,7 @@ fn network_rows(state: &State) -> Vec<Row> {
                 Row::Entry(Entry {
                     glyph: Some(WIRELESS),
                     label: network.name.clone(),
+                    under: String::new(),
                     detail,
                     checked: network.connected,
                     act: Some(act),
@@ -297,18 +319,18 @@ fn network_rows(state: &State) -> Vec<Row> {
             }));
         }
     }
-    rows.push(Row::Line);
-    let settings = Act::Settings("ms-settings:network-status");
-    rows.push(Entry::row(SETTINGS, "Network settings", settings));
     rows
 }
 
 fn sound_rows(state: &State) -> Vec<Row> {
-    let mut rows = vec![Row::Header("Sound"), Row::Heading("Output")];
+    let settings = Act::Settings("ms-settings:sound");
+    let mut rows = vec![Row::Header("Sound", Some(settings)), Row::Heading("Output")];
     rows.extend(state.outputs.iter().map(|device| {
+        let (what, whose) = split_device(&device.name);
         Row::Entry(Entry {
             glyph: Some(SPEAKER),
-            label: device.name.clone(),
+            label: what.into(),
+            under: whose.into(),
             detail: String::new(),
             checked: device.id == state.current,
             act: Some(Act::Output(device.id.clone())),
@@ -318,6 +340,7 @@ fn sound_rows(state: &State) -> Vec<Row> {
         rows.push(Row::Entry(Entry {
             glyph: Some('\u{E995}'),
             label: "Spatial sound".into(),
+            under: String::new(),
             detail: if on { "Windows Sonic" } else { "Off" }.into(),
             checked: false,
             act: Some(Act::Go(Page::Spatial)),
@@ -335,8 +358,6 @@ fn sound_rows(state: &State) -> Vec<Row> {
             more: None,
         })
     }));
-    rows.push(Row::Line);
-    rows.push(Entry::row(SETTINGS, "Sound settings", Act::Settings("ms-settings:sound")));
     rows
 }
 
@@ -346,13 +367,14 @@ fn spatial_rows(state: &State) -> Vec<Row> {
         Row::Entry(Entry {
             glyph: None,
             label: label.into(),
+            under: String::new(),
             detail: String::new(),
             checked: on == value,
             act: Some(Act::Sonic(value)),
         })
     };
     let mut rows = vec![
-        Row::Header("Spatial sound"),
+        Row::Header("Spatial sound", None),
         choice("Off", false),
         choice("Windows Sonic for Headphones", true),
     ];
@@ -388,16 +410,11 @@ fn lay(rows: &[Row]) -> (Vec<Bounds>, f32) {
     (areas, y + PAD)
 }
 
-/// The band of a slider's row that holds the slider itself, below any name.
-fn band(area: Bounds, slider: &Slider) -> Bounds {
-    let top = if slider.name.is_empty() { 0.0 } else { 18.0 };
-    Bounds { y: area.y + top, h: area.h - top, ..area }
-}
-
+/// The part of a slider's row its bar runs along, after any name.
 fn track(area: Bounds, slider: &Slider) -> Bounds {
-    let band = band(area, slider);
+    let name = if slider.name.is_empty() { 0.0 } else { NAME };
     let end = if slider.more.is_some() { MORE } else { 0.0 };
-    Bounds { x: band.x + MARK, w: band.w - MARK - end - PERCENT, ..band }
+    Bounds { x: area.x + MARK + name, w: area.w - MARK - name - end - PERCENT, ..area }
 }
 
 fn level_at(track: Bounds, x: f32) -> f32 {
@@ -431,16 +448,21 @@ fn hit(page: Page, rows: &[Row], x: f32, y: f32) -> Option<(Spot, Hit)> {
     let area = areas[row];
     let spot = |part| Spot { row, part };
     match &rows[row] {
-        Row::Header(_) => Some((spot(0), Hit::Act(Act::Go(page.parent())))),
+        Row::Header(_, settings) => match settings {
+            Some(settings) if x >= area.x + area.w - MORE => {
+                Some((spot(1), Hit::Act(settings.clone())))
+            }
+            _ => Some((spot(0), Hit::Act(Act::Go(page.parent())))),
+        },
+        Row::Footer(act) => {
+            (x >= area.x + area.w - MORE).then(|| (spot(0), Hit::Act(act.clone())))
+        }
         Row::Entry(entry) => Some((spot(0), Hit::Act(entry.act.clone()?))),
         Row::Tiles(found) => {
             let part = tiles(area, found.len()).iter().position(|tile| tile.contains(x, y))?;
             Some((spot(part), Hit::Act(found[part].act.clone())))
         }
         Row::Slider(slider) => {
-            if y < band(area, slider).y {
-                return None;
-            }
             if x < area.x + MARK {
                 let mute = Act::Mute(slider.channel.clone(), !slider.volume.muted);
                 return Some((spot(0), Hit::Act(mute)));
@@ -450,8 +472,12 @@ fn hit(page: Page, rows: &[Row], x: f32, y: f32) -> Option<(Spot, Hit)> {
                     Some((spot(2), Hit::Act(Act::Go(more))))
                 }
                 _ => {
-                    let level = level_at(track(area, slider), x);
-                    Some((spot(1), Hit::Slide(slider.channel.clone(), level)))
+                    let track = track(area, slider);
+                    // A click on the name is not a volume of nothing.
+                    if !slider.name.is_empty() && x < track.x - 8.0 {
+                        return None;
+                    }
+                    Some((spot(1), Hit::Slide(slider.channel.clone(), level_at(track, x))))
                 }
             }
         }
@@ -741,6 +767,7 @@ impl Quick {
     ) -> Result<()> {
         self.fly.track();
         self.pointer = (x, y);
+        self.fly.glass.glow(Some((x, y)), self.fly.scale, theme);
         if let Some(channel) = self.drag.clone() {
             let (x, _) = self.units(x, y);
             let (areas, _) = lay(&self.rows);
@@ -765,6 +792,7 @@ impl Quick {
     pub fn pointer_left(&mut self, renderer: &Renderer, theme: &Theme) -> Result<()> {
         self.fly.left();
         self.hover = None;
+        self.fly.glass.glow(None, self.fly.scale, theme);
         self.render(renderer, theme)
     }
 
@@ -781,7 +809,11 @@ impl Quick {
             Some((channel, level)) => {
                 self.slide(&channel, (level + notches * 0.02).clamp(0.0, 1.0));
             }
-            None => self.scroll -= notches * 48.0,
+            None => {
+                self.scroll -= notches * 48.0;
+                // The highlight jumps with its row rather than trailing it.
+                self.fly.glass.lens(None, 0.0, theme.hover);
+            }
         }
         self.show_rows(renderer, theme)
     }
@@ -805,8 +837,16 @@ impl Quick {
         let fonts = Fonts::new(renderer, s)?;
         let (areas, _) = lay(&self.rows);
         let Self { fly, rows, hover, scroll, .. } = self;
+        let lit = hover.and_then(|spot| {
+            let row = rows.get(spot.row)?;
+            let area = areas.get(spot.row)?;
+            let area = Bounds { y: area.y - *scroll, ..*area };
+            let area = lit(row, area, spot.part)?;
+            Some(Bounds { x: area.x * s, y: area.y * s, w: area.w * s, h: area.h * s })
+        });
+        fly.glass.lens(lit, 8.0 * s, theme.hover);
         fly.glass.draw(|target| {
-            draw_rim(target, panel, radius, theme.rim, s.max(1.0))?;
+            draw_glass(target, panel, radius, theme, s.max(1.0))?;
             let brush = Brush { target, renderer, fonts: &fonts, theme, s };
             for (at, (row, area)) in rows.iter().zip(&areas).enumerate() {
                 let area = Bounds { y: area.y - *scroll, ..*area };
@@ -822,6 +862,8 @@ struct Fonts {
     body: IDWriteTextFormat,
     strong: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    /// The second line of a row.
+    caption: IDWriteTextFormat,
     /// Centred, for tiles and figures.
     label: IDWriteTextFormat,
     detail: IDWriteTextFormat,
@@ -842,13 +884,16 @@ impl Fonts {
         let small = font(dwrite, 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?;
         let label = line(11.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         let detail = line(12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let caption = line(11.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         unsafe {
+            caption.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             strong.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             detail.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         }
-        Ok(Self { body, strong, small, label, detail, icons: symbols(dwrite, 16.0 * s)? })
+        let icons = symbols(dwrite, 16.0 * s)?;
+        Ok(Self { body, strong, small, caption, label, detail, icons })
     }
 }
 
@@ -857,6 +902,24 @@ fn on(color: D2D1_COLOR_F) -> D2D1_COLOR_F {
     let light = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b > 0.6;
     let value = if light { 0.0 } else { 1.0 };
     D2D1_COLOR_F { r: value, g: value, b: value, a: 1.0 }
+}
+
+/// Where the highlight goes for a part of a row. Tiles and the knob of a
+/// slider light up by themselves.
+fn lit(row: &Row, area: Bounds, part: usize) -> Option<Bounds> {
+    let mark = Bounds { w: MARK, ..area };
+    let end = Bounds { x: area.x + area.w - MORE, w: MORE, ..area };
+    match row {
+        Row::Header(..) => Some(if part == 0 { mark } else { end }),
+        Row::Footer(_) => Some(end),
+        Row::Entry(_) => Some(area),
+        Row::Slider(_) => match part {
+            0 => Some(mark),
+            2 => Some(end),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// What it takes to paint a row. Areas are given at 96 DPI.
@@ -897,14 +960,17 @@ impl Brush<'_> {
         let mark = Bounds { w: MARK, ..area };
         let end = Bounds { x: area.x + area.w - MORE, w: MORE, ..area };
         match row {
-            Row::Header(title) => {
-                if hovered.is_some() {
-                    self.fill(mark, 8.0, theme.hover)?;
-                }
+            Row::Header(title, settings) => {
                 self.glyph(BACK, mark, theme.text)?;
-                let words = Bounds { x: area.x + MARK + 4.0, w: area.w - MARK - 4.0, ..area };
-                self.text(title, &self.fonts.strong, words, theme.text)
+                let words =
+                    Bounds { x: area.x + MARK + 4.0, w: area.w - MARK - MORE - 4.0, ..area };
+                self.text(title, &self.fonts.strong, words, theme.text)?;
+                if settings.is_some() {
+                    self.glyph(SETTINGS, end, theme.subtle)?;
+                }
+                Ok(())
             }
+            Row::Footer(_) => self.glyph(SETTINGS, end, theme.subtle),
             Row::Heading(title) => {
                 let words = Bounds { x: area.x + 8.0, w: area.w - 8.0, ..area };
                 self.text(title, &self.fonts.strong, words, theme.subtle)
@@ -918,9 +984,6 @@ impl Brush<'_> {
                 self.fill(line, 0.0, theme.rim)
             }
             Row::Entry(entry) => {
-                if hovered.is_some() {
-                    self.fill(area, 8.0, theme.hover)?;
-                }
                 if let Some(glyph) = entry.glyph {
                     self.glyph(glyph, mark, theme.text)?;
                 }
@@ -945,7 +1008,13 @@ impl Brush<'_> {
                     right = detail.x - 8.0;
                 }
                 let words = Bounds { x: left, w: right - left, ..area };
-                self.text(&entry.label, &self.fonts.body, words, theme.text)
+                if entry.under.is_empty() {
+                    return self.text(&entry.label, &self.fonts.body, words, theme.text);
+                }
+                let top = Bounds { y: words.y + 6.0, h: 19.0, ..words };
+                self.text(&entry.label, &self.fonts.body, top, theme.text)?;
+                let below = Bounds { y: words.y + 24.0, h: 17.0, ..words };
+                self.text(&entry.under, &self.fonts.caption, below, theme.subtle)
             }
             Row::Tiles(found) => {
                 for (at, (tile, spot)) in found.iter().zip(tiles(area, found.len())).enumerate() {
@@ -967,16 +1036,11 @@ impl Brush<'_> {
                 Ok(())
             }
             Row::Slider(slider) => {
+                self.glyph(volume_glyph(Some(&slider.volume)), mark, theme.text)?;
                 if !slider.name.is_empty() {
-                    let name = Bounds { x: area.x + MARK, w: area.w - MARK, h: 22.0, ..area };
+                    let name = Bounds { x: area.x + MARK + 4.0, w: NAME - 16.0, ..area };
                     self.text(&slider.name, &self.fonts.body, name, theme.text)?;
                 }
-                let band = band(area, slider);
-                let mute = Bounds { w: MARK, ..band };
-                if hovered == Some(0) {
-                    self.fill(mute, 8.0, theme.hover)?;
-                }
-                self.glyph(volume_glyph(Some(&slider.volume)), mute, theme.text)?;
 
                 let track = track(area, slider);
                 let level = slider.volume.level.clamp(0.0, 1.0);
@@ -995,15 +1059,11 @@ impl Brush<'_> {
                 self.fill(spot, knob / 2.0, color)?;
 
                 // A little clear of the knob at the far end.
-                let figure = Bounds { x: track.x + track.w + 4.0, w: PERCENT, ..band };
+                let figure = Bounds { x: track.x + track.w + 4.0, w: PERCENT, ..area };
                 let percent = format!("{}", (level * 100.0).round());
                 self.text(&percent, &self.fonts.label, figure, theme.subtle)?;
                 if slider.more.is_some() {
-                    let more = Bounds { x: end.x, w: end.w, ..band };
-                    if hovered == Some(2) {
-                        self.fill(more, 8.0, theme.hover)?;
-                    }
-                    self.glyph(CHEVRON, more, theme.text)?;
+                    self.glyph(CHEVRON, end, theme.text)?;
                 }
                 Ok(())
             }
@@ -1048,6 +1108,7 @@ mod tests {
             .flat_map(|row| match row {
                 Row::Entry(entry) => entry.act.clone().into_iter().collect(),
                 Row::Tiles(found) => found.iter().map(|tile| tile.act.clone()).collect(),
+                Row::Footer(act) => vec![act.clone()],
                 _ => Vec::new(),
             })
             .collect()
@@ -1103,7 +1164,7 @@ mod tests {
         assert_eq!(acts(&network_rows(&state))[0], Act::Radio(Kind::Wireless, true));
         // No adapter, nothing to say about wireless.
         state.wireless = Wireless::Absent;
-        assert_eq!(acts(&network_rows(&state)).len(), 1);
+        assert_eq!(acts(&network_rows(&state)).len(), 0);
     }
 
     #[test]
@@ -1161,11 +1222,76 @@ mod tests {
     }
 
     #[test]
+    fn a_cog_opens_the_settings_behind_a_page() {
+        let end = WIDTH - PAD - 5.0;
+        let at = |page, y| hit(page, &rows(page, &state()), end, y).map(|(_, hit)| hit);
+        let settings = |page| Some(Hit::Act(Act::Settings(page)));
+        assert_eq!(at(Page::Sound, PAD + 5.0), settings("ms-settings:sound"));
+        assert_eq!(at(Page::Network, PAD + 5.0), settings("ms-settings:network-status"));
+        let height = lay(&main_rows(&state())).1;
+        assert_eq!(at(Page::Main, height - PAD - 5.0), Some(Hit::Act(Act::QuickSettings)));
+    }
+
+    #[test]
+    fn a_device_is_named_on_two_lines() {
+        let split = split_device("Speakers (2- Maker Headset (USB))");
+        assert_eq!(split, ("Speakers", "Maker Headset (USB)"));
+        assert_eq!(split_device("Line (Audio - Pro)"), ("Line", "Audio - Pro"));
+        assert_eq!(split_device("Headphones"), ("Headphones", ""));
+    }
+
+    #[test]
     fn the_symbols_follow_the_volume() {
         let at = |level, muted| volume_glyph(Some(&Volume { level, muted }));
         assert_eq!(at(0.9, true), volume_glyph(None));
         assert_ne!(at(0.1, false), at(0.9, false));
         assert_ne!(link_glyph(Link::Wired), link_glyph(Link::Offline));
+    }
+
+    #[test]
+    #[ignore = "saves pictures to target/look"]
+    fn look() {
+        let renderer = testing::renderer();
+        let theme = crate::theme::current(&Config::default());
+        let mut quick = Quick::new(renderer).unwrap();
+        quick.state = state();
+        quick.state.radios.wireless = Some(true);
+        quick.state.sonic = Some(true);
+        quick.state.outputs = vec![
+            Device { id: "a".into(), name: "LG ULTRAWIDE (NVIDIA High Definition Audio)".into() },
+            Device {
+                id: "b".into(),
+                name: "Speakers (2- CORSAIR HS65 SURROUND USB Adapter)".into(),
+            },
+        ];
+        let app = |name: &str, level| AppVolume {
+            key: name.into(),
+            name: name.into(),
+            volume: Volume { level, muted: false },
+        };
+        quick.state.apps = vec![app("Mozilla Firefox", 1.0), app("System sounds", 0.6)];
+        quick.state.wireless = Wireless::Networks(vec![
+            Network { name: "Home".into(), signal: 90, connected: true, profile: None },
+            Network { name: "Neighbour".into(), signal: 40, connected: false, profile: None },
+        ]);
+        let tint = theme.solid_tint(209);
+        for (name, page) in [
+            ("quick-main", Page::Main),
+            ("quick-network", Page::Network),
+            ("quick-sound", Page::Sound),
+            ("quick-spatial", Page::Spatial),
+        ] {
+            quick.page = page;
+            let (width, height) = (WIDTH, lay(&rows(page, &quick.state)).1);
+            testing::look(name, (width, height), tint, 14.0, || {
+                quick.fly.open = true;
+                quick.fly.scale = 1.0;
+                quick.fly.size = (width, height);
+                quick.wanted = height;
+                quick.show_rows(renderer, &theme).unwrap();
+            });
+        }
+        quick.fly.open = false;
     }
 
     #[test]
