@@ -46,6 +46,7 @@ pub const RENAME_GROUP: usize = 11;
 pub const DELETE_GROUP: usize = 12;
 pub const RUN_AS_ADMIN: usize = 13;
 pub const UNINSTALL: usize = 14;
+pub const END_TASK: usize = 15;
 /// Plus the group's position in the list.
 pub const GROUP: usize = 100;
 

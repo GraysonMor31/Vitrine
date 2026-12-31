@@ -116,9 +116,9 @@ window afterwards. Errors go to `vitrine.log` beside it.
 
 Turn it on with **Use Vitrine taskbar** in the right-click menu or the settings.
 
-- Start, then pinned and running apps, with quick settings and clock on the
-  right. Start opens Vitrine's menu; quick settings and notifications open
-  Windows' own.
+- Start, then pinned and running apps, with the background apps, network and
+  sound, and the clock on the right. Start opens Vitrine's menu; the clock opens
+  Windows' notifications.
 - Start and the apps sit in the middle, like a Mac, or at the left, like classic
   Windows; the Start menu opens above them either way.
 - **Taskbar size** in the settings makes the whole bar smaller or larger.
@@ -127,13 +127,45 @@ Turn it on with **Use Vitrine taskbar** in the right-click menu or the settings.
 - Click an app to open it, bring it forward or minimize it. Repeated clicks walk
   through its windows. Middle-click opens another window.
 - Right-click a running app and choose **Pin to taskbar**, or a pinned one and
-  choose **Unpin from taskbar**.
-- **No tray icons yet.** Turn the taskbar off when you need one.
+  choose **Unpin from taskbar**. **End task** stops the app at once, as Task
+  Manager does, so anything unsaved is lost. It is not offered for Explorer.
 - It sets the Windows taskbar to auto-hide and hides it. Auto-hide applies to
   all monitors, so secondary taskbars will hide themselves too.
 
 Start the .exe from Windows while the taskbar is on: programs launched from a WSL
 terminal may be closed along with it.
+
+### Background apps
+
+The arrow on the right shows the icons of programs running in the background, as
+Windows' hidden tray icons do. Click, double-click or right-click one as you
+would there.
+
+While the taskbar is on, Vitrine receives those icons in Explorer's place and
+passes every one on, so Windows still has them all when you turn it off. A
+program that does not answer Windows' request to add its icon again shows up
+once it next changes it, or after it restarts.
+
+### Network and sound
+
+Click the network and volume symbols.
+
+- **Volume**: drag or scroll the slider; click the speaker to mute.
+- **Sound** (the arrow beside the slider): choose the output device, set each
+  app's volume in the mixer, and see under **Spatial sound** whether **Windows
+  Sonic for Headphones** is on, for devices that support it. You can pick it or
+  turn it off there, but Windows may refuse the change from another app; the
+  panel then links to Sound settings.
+- **Wi-Fi**, **Bluetooth** and **Microphone** buttons turn each on or off. Each
+  is there only if the computer has one.
+- The top line says whether you are on Ethernet or Wi-Fi. Click it for wireless
+  networks: saved ones connect at once, and new ones open Windows' own page,
+  which asks for the password. Windows lists networks only when location access
+  is on.
+- **All quick settings** opens Windows' own.
+
+Windows publishes no way to change the output device, so this uses the same
+unpublished interface as other sound switchers; an update could break it.
 
 ### Getting the Windows taskbar back
 
@@ -259,6 +291,9 @@ use.
 | `apps.rs` | Reading the installed apps |
 | `native.rs` | Hiding and restoring the Windows taskbar |
 | `windows_list.rs` | Reading and controlling open windows |
+| `tray.rs`, `overflow.rs` | Background apps' icons and their panel |
+| `quick.rs`, `flyout.rs` | The network and sound panel |
+| `sound.rs`, `network.rs`, `radios.rs` | Audio devices, the connection, Wi-Fi and Bluetooth |
 | `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
 | `buttons.rs`, `layout.rs`, `drag.rs`, `search.rs`, `spring.rs`, `config.rs`, `color.rs`, `clock.rs`, `edit.rs`, `todo.rs`, `focus.rs` | Plain logic with unit tests |
 | `theme.rs`, `icons.rs` | Colors and shell icons |
@@ -271,7 +306,7 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
 
 ## Roadmap
 
-1. **Taskbar:** tray icons, window previews, other monitors.
+1. **Taskbar:** window previews, other monitors.
 2. **File search.** Read the NTFS master file table once
    (`FSCTL_ENUM_USN_DATA`), then follow the change journal, as Everything does.
    Local names only: no web, no AI. This needs administrator rights, so it
@@ -282,7 +317,7 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
      need to choose which to index, or keep part of the index on disk.
 3. **Start menu.** File results from the search index, and possibly opening on
    the Win key, which needs a low-level keyboard hook.
-4. **Island extras.** Volume and notifications.
+4. **Island extras.** Notifications.
 5. **Personalization.** Fonts, sizes and rounding, and wallpapers that move.
 
 ## References

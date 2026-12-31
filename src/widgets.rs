@@ -112,6 +112,10 @@ pub enum Click {
     Start,
     Media(Button),
     Stats,
+    /// The caret, for the background apps.
+    Tray,
+    /// The network and sound symbols.
+    Quick,
 }
 
 /// What a bar's widgets are showing.

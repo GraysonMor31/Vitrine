@@ -22,6 +22,8 @@ pub enum Target {
     App(usize),
     Media,
     Stats,
+    /// The caret that shows the background apps.
+    Tray,
     QuickSettings,
     Clock,
 }
@@ -50,6 +52,7 @@ pub struct BarLayout {
     /// Absent when not wanted or there is no room.
     pub media: Option<Bounds>,
     pub stats: Option<Bounds>,
+    pub tray: Bounds,
     pub quick: Bounds,
     pub clock: Bounds,
 }
@@ -73,11 +76,15 @@ impl BarLayout {
         let item = |x: f32, w: f32| Bounds { x, y: pad, w, h: side };
 
         let clock = item(width - pad - 100.0 * scale, 100.0 * scale);
-        let quick = item(clock.x - gap - side, side);
+        // Wide enough for the network and sound symbols side by side.
+        let wide = side * 1.6;
+        let quick = item(clock.x - gap - wide, wide);
+        let narrow = side * 0.7;
+        let tray = item(quick.x - gap - narrow, narrow);
 
         // Leaves the apps room for at least a handful.
         let least = pad + side * 8.0;
-        let mut edge = quick.x;
+        let mut edge = tray.x;
         let mut widget = |wanted: f32| {
             let x = edge - gap - wanted;
             (wanted > 0.0 && x >= least).then(|| {
@@ -103,7 +110,7 @@ impl BarLayout {
         let apps = (0..count)
             .map(|i| item(left + side + spacing + i as f32 * step, step - spacing))
             .collect();
-        Self { start: item(left, side), apps, media, stats, quick, clock }
+        Self { start: item(left, side), apps, media, stats, tray, quick, clock }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Target> {
@@ -113,6 +120,8 @@ impl BarLayout {
             Some(Target::Media)
         } else if self.stats.is_some_and(|b| b.contains(x, y)) {
             Some(Target::Stats)
+        } else if self.tray.contains(x, y) {
+            Some(Target::Tray)
         } else if self.quick.contains(x, y) {
             Some(Target::QuickSettings)
         } else if self.clock.contains(x, y) {
