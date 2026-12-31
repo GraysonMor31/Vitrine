@@ -63,8 +63,16 @@ Name: "{userstartup}\Vitrine"; Filename: "{app}\vitrine.exe"; Tasks: startup
 
 [Run]
 Filename: "{app}\vitrine.exe"; Description: "Start Vitrine now"; Flags: nowait postinstall skipifsilent
+; An update started from Vitrine's settings shows no pages, so it starts
+; Vitrine again itself.
+Filename: "{app}\vitrine.exe"; Flags: nowait; Check: Relaunch
 
 [Code]
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;
+
 { Runs one of Vitrine's helper commands and waits for it to succeed. }
 function Helper(const Exe, Argument: String): Boolean;
 var

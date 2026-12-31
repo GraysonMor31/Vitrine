@@ -32,6 +32,7 @@ use crate::menu::{self, MenuItem};
 use crate::overflow::Overflow;
 use crate::quick::{self, Quick};
 use crate::settings::{self, Request, Settings};
+use crate::update;
 use crate::start::{self, Change, Naming, Reply, StartMenu, Subject};
 use crate::taskbar::{Taskbar, APPBAR_MESSAGE, POLL_TIMER};
 use crate::theme::{self, Theme};
@@ -1065,6 +1066,9 @@ fn settings_request(owner: HWND, request: Request) {
             });
             load_wallpaper();
         }
+        Request::CheckForUpdate => update::check(owner),
+        Request::InstallUpdate(release) => update::install(owner, release),
+        Request::ReleaseNotes(page) => dock::open(&page),
     }
     with(|app| app.settings.render(&app.config, &app.theme, &app.renderer));
 }
@@ -1081,6 +1085,14 @@ fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> 
         }
         settings::REPAINT_MESSAGE => {
             with(|app| app.settings.render(&app.config, &app.theme, &app.renderer));
+        }
+        update::UPDATE_MESSAGE => {
+            if let Some(status) = update::take() {
+                with(|app| {
+                    app.settings.update = status;
+                    app.settings.render(&app.config, &app.theme, &app.renderer)
+                });
+            }
         }
         WM_CLOSE => {
             with(|app| app.settings.close());

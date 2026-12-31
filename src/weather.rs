@@ -3,19 +3,12 @@
 //! forecast, where it is. Fetching waits on the network, so it belongs on a
 //! background thread.
 
-use std::ffi::c_void;
-
-use windows::core::{w, Result, HSTRING, PCWSTR};
+use windows::core::{Result, HSTRING, PCWSTR};
 use windows::Data::Json::{JsonArray, JsonObject};
 use windows::Win32::Globalization::GetLocaleInfoEx;
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-};
 
 use crate::config::Units;
+use crate::http;
 
 const GEOCODING: &str = "geocoding-api.open-meteo.com";
 const FORECAST: &str = "api.open-meteo.com";
@@ -191,85 +184,9 @@ fn read_forecast(answer: &str, place: String) -> Result<Report> {
     })
 }
 
-/// Closes a WinHTTP handle when it goes.
-struct Handle(*mut c_void);
-
-impl Handle {
-    fn new(raw: *mut c_void) -> Result<Self> {
-        if raw.is_null() {
-            Err(windows::core::Error::from_thread())
-        } else {
-            Ok(Self(raw))
-        }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-
-/// Fetches `path` from `host` over HTTPS.
+/// Fetches `path` from `host`.
 fn get(host: &str, path: &str) -> Result<String> {
-    unsafe {
-        let session = Handle::new(WinHttpOpen(
-            w!("Vitrine"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 10_000)?;
-        let connection = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            connection.0,
-            w!("GET"),
-            &HSTRING::from(path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-
-        let (mut status, mut length) = (0u32, size_of::<u32>() as u32);
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut c_void),
-            &mut length,
-            std::ptr::null_mut(),
-        )?;
-        if status != 200 {
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                format!("{host} answered {status}"),
-            ));
-        }
-
-        let mut body = Vec::new();
-        loop {
-            let mut waiting = 0;
-            WinHttpQueryDataAvailable(request.0, &mut waiting)?;
-            if waiting == 0 || body.len() > LIMIT {
-                break;
-            }
-            let at = body.len();
-            body.resize(at + waiting as usize, 0);
-            let mut read = 0;
-            WinHttpReadData(
-                request.0,
-                body[at..].as_mut_ptr() as *mut c_void,
-                waiting,
-                &mut read,
-            )?;
-            body.truncate(at + read as usize);
-        }
-        Ok(String::from_utf8_lossy(&body).into_owned())
-    }
+    Ok(String::from_utf8_lossy(&http::get(host, path, LIMIT)?).into_owned())
 }
 
 /// The weather for a city as typed, or why there is none.
