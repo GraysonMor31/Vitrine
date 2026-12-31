@@ -3,14 +3,18 @@
 
 use std::path::Path;
 
-use windows::core::{Interface, Result, HSTRING, PWSTR};
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::core::{Interface, Result, HSTRING, PCSTR, PSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, PROPERTYKEY};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_FileDescription, PKEY_Link_TargetParsingPath};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
-    SHCreateItemFromParsingName, SHGetKnownFolderItem, KF_FLAG_DEFAULT, SIGDN,
-    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, BHID_SFUIObject, IContextMenu, FOLDERID_AppsFolder, IEnumShellItems,
+    IShellItem, IShellItem2, SHCreateItemFromParsingName, SHGetKnownFolderItem,
+    CMINVOKECOMMANDINFO, GCS_VERBW, KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, HMENU, SW_SHOWNORMAL,
 };
 
 use crate::config::expand_env;
@@ -67,6 +71,100 @@ fn item(path: &str) -> Option<IShellItem> {
     unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }.ok()
 }
 
+/// What Windows' own menu for an app can do that Vitrine's passes on to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    RunAsAdmin,
+    Uninstall,
+}
+
+impl Action {
+    /// Whether the shell's verb of this name is this action. Desktop and Store
+    /// apps differ in case, and optional Windows features prefix theirs.
+    fn is_verb(self, verb: &str) -> bool {
+        let names: &[&str] = match self {
+            Self::RunAsAdmin => &["runas"],
+            Self::Uninstall => &["uninstall", "Feature.Uninstall"],
+        };
+        names.iter().any(|name| verb.eq_ignore_ascii_case(name))
+    }
+}
+
+/// The actions Windows offers for one item, kept to carry one of them out.
+pub struct Offer {
+    context: IContextMenu,
+    /// The shell's menu, which lives as long as `context` may be asked things.
+    menu: HMENU,
+    verbs: Vec<(Action, String)>,
+}
+
+impl Drop for Offer {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyMenu(self.menu) };
+    }
+}
+
+/// Asks Windows what can be done with the item at `path`. Other programs add to
+/// these menus, so this can pump messages.
+pub fn offer(path: &str) -> Option<Offer> {
+    /// The first of the ids the shell may give its entries.
+    const FIRST: u32 = 1;
+    let context: IContextMenu =
+        unsafe { item(path)?.BindToHandler(None, &BHID_SFUIObject) }.ok()?;
+    let mut offer = Offer { context, menu: unsafe { CreatePopupMenu() }.ok()?, verbs: Vec::new() };
+    let filled = unsafe { offer.context.QueryContextMenu(offer.menu, 0, FIRST, 0x7fff, 0) };
+    filled.ok().ok()?;
+    for at in 0..unsafe { GetMenuItemCount(Some(offer.menu)) } {
+        let id = unsafe { GetMenuItemID(offer.menu, at) };
+        // Separators and submenus have no id of their own.
+        if id == u32::MAX || id < FIRST {
+            continue;
+        }
+        let mut name = [0u16; 128];
+        let asked = unsafe {
+            offer.context.GetCommandString(
+                (id - FIRST) as usize,
+                GCS_VERBW,
+                None,
+                PSTR(name.as_mut_ptr().cast()),
+                name.len() as u32,
+            )
+        };
+        let end = name.iter().position(|&unit| unit == 0).unwrap_or(0);
+        let verb = String::from_utf16_lossy(&name[..end]);
+        let action = [Action::RunAsAdmin, Action::Uninstall]
+            .into_iter()
+            .find(|action| action.is_verb(&verb));
+        if let (Ok(()), Some(action)) = (asked, action) {
+            offer.verbs.push((action, verb));
+        }
+    }
+    Some(offer)
+}
+
+impl Offer {
+    pub fn has(&self, action: Action) -> bool {
+        self.verbs.iter().any(|(offered, _)| *offered == action)
+    }
+
+    /// Does what choosing it in Windows' own menu would, with `owner` as the
+    /// window behind any prompt.
+    pub fn invoke(&self, action: Action, owner: HWND) -> Result<()> {
+        let Some((_, verb)) = self.verbs.iter().find(|(offered, _)| *offered == action) else {
+            return Ok(());
+        };
+        let verb = format!("{verb}\0");
+        let command = CMINVOKECOMMANDINFO {
+            cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+            hwnd: owner,
+            lpVerb: PCSTR(verb.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { self.context.InvokeCommand(&command) }
+    }
+}
+
 /// Whether there is still something to open at `path`, which is a file system
 /// path or a `shell:` one.
 pub fn exists(path: &str) -> bool {
@@ -109,6 +207,7 @@ mod tests {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
 
+    use super::Action;
     use crate::testing;
 
     #[test]
@@ -124,6 +223,24 @@ mod tests {
         ];
         assert_eq!(super::present(&paths), [there.clone()]);
         assert!(super::exists(&there) && !super::exists("C:\\no\\such\\file"));
+    }
+
+    #[test]
+    fn shell_verbs_are_known_however_they_are_spelled() {
+        assert!(Action::RunAsAdmin.is_verb("RunAs") && Action::RunAsAdmin.is_verb("runas"));
+        assert!(Action::Uninstall.is_verb("Uninstall"));
+        assert!(Action::Uninstall.is_verb("Feature.Uninstall"));
+        assert!(!Action::RunAsAdmin.is_verb("runasuser") && !Action::Uninstall.is_verb("open"));
+    }
+
+    /// Only asks: nothing is run.
+    #[test]
+    fn a_program_can_be_elevated_but_a_loose_one_not_uninstalled() {
+        testing::com();
+        let offer = super::offer("C:\\Windows\\System32\\cmd.exe").expect("a menu");
+        assert!(offer.has(Action::RunAsAdmin));
+        assert!(!offer.has(Action::Uninstall));
+        assert!(super::offer("C:\\no\\such\\file").is_none());
     }
 
     #[test]
@@ -152,7 +269,13 @@ mod tests {
             let path = HSTRING::from(app.path.as_str());
             let found: Result<IShellItem> = unsafe { SHCreateItemFromParsingName(&path, None) };
             let note = if found.is_ok() { "" } else { "  <- path does not resolve" };
-            println!("{} | {} | {:?}{note}", app.name, app.path, app.target);
+            let offer = super::offer(&app.path);
+            let has = |action| offer.as_ref().is_some_and(|offer| offer.has(action));
+            let (admin, uninstall) = (has(Action::RunAsAdmin), has(Action::Uninstall));
+            println!(
+                "{} | {} | {:?} | admin {admin}, uninstall {uninstall}{note}",
+                app.name, app.path, app.target
+            );
         }
         for path in ["C:\\Windows\\explorer.exe", "C:\\Windows\\System32\\cmd.exe"] {
             println!("{path} -> {}", super::label(path));

@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETTINGCHANGE, WM_TIMER,
 };
 
+use crate::apps::Action;
 use crate::config::{self, Config, Setting};
 use crate::dialog::{self, Pick};
 use crate::dock::{self, Dock};
@@ -733,16 +734,33 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
     }
 }
 
+/// Hands an action to Windows, which shows its own prompt or page. The Start
+/// menu is closed afterwards, so that what opens may still take the foreground.
+/// Nothing is borrowed, since Windows pumps messages while it works.
+fn run_action(owner: HWND, offer: Option<&apps::Offer>, action: Action) {
+    let Some(offer) = offer else { return };
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    // Turning down the administrator prompt ends up here too.
+    if let Err(error) = offer.invoke(action, owner) {
+        log(&format!("{action:?}: {error}"));
+    }
+    with(|app| app.start.close());
+}
+
 /// The Start menu's right-click menu, for an app or a group. Like [`panel_menu`], no
 /// borrow is held while it shows.
 fn start_menu(owner: HWND, lparam: LPARAM) {
     let (x, y) = win::pointer(lparam);
-    let Some(Some((subject, pins, groups, folder))) = with(|app| {
+    let Some(Some((subject, installed, pins, groups, folder))) = with(|app| {
         let subject = app.start.open.then(|| app.start.subject_at(x, y)).flatten();
         Ok(subject.map(|subject| {
+            let installed = match &subject {
+                Subject::App(app_entry) => app.start.installed_path(app_entry),
+                Subject::Group(_) => String::new(),
+            };
             let pins: Vec<String> = app.config.pins.iter().map(|raw| expanded(raw)).collect();
             let folder = app.start.folder().map(str::to_string);
-            (subject, pins, config::gather(&app.config.groups), folder)
+            (subject, installed, pins, config::gather(&app.config.groups), folder)
         }))
     }) else {
         return;
@@ -796,14 +814,35 @@ fn start_menu(owner: HWND, lparam: LPARAM) {
             } else {
                 MenuItem::entry(menu::UNPIN, "Unpin from taskbar")
             };
-            let mut items = vec![pin, MenuItem::Submenu { label: "Groups".into(), items: choices }];
+            // Asked with nothing borrowed, as other programs answer too.
+            let offer = apps::offer(&installed);
+            let offers = |action| offer.as_ref().is_some_and(|offer| offer.has(action));
+
+            let mut items = Vec::new();
+            if offers(Action::RunAsAdmin) {
+                items.push(MenuItem::entry(menu::RUN_AS_ADMIN, "Run as administrator"));
+            }
+            items.push(pin);
+            items.push(MenuItem::Submenu { label: "Groups".into(), items: choices });
             if let Some(folder) = &folder {
                 let label = format!("Remove from {folder}");
                 items.push(MenuItem::entry(menu::REMOVE_FROM_GROUP, &label));
             }
+            if offers(Action::Uninstall) {
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::entry(menu::UNINSTALL, "Uninstall"));
+            }
 
             match popup(owner, &items) {
                 0 => return,
+                menu::RUN_AS_ADMIN => {
+                    run_action(owner, offer.as_ref(), Action::RunAsAdmin);
+                    return;
+                }
+                menu::UNINSTALL => {
+                    run_action(owner, offer.as_ref(), Action::Uninstall);
+                    return;
+                }
                 menu::PIN => add_pin(&subject.path),
                 menu::UNPIN => remove_pins(&pinned),
                 menu::NEW_GROUP => {

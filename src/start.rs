@@ -647,6 +647,19 @@ impl StartMenu {
         self.activate(layout.hit(x, y, self.scroll), renderer, theme)
     }
 
+    /// The path of the installed app that a pin or group entry stands for, so
+    /// that it is offered what that app is. An entry that could stand for
+    /// several is left as it is: uninstalling the wrong one would be worse.
+    pub fn installed_path(&self, entry: &App) -> String {
+        let listed = self.apps.iter().find(|app| search::same_path(&app.path, &entry.path));
+        let mut started = self.apps.iter().filter(|app| search::is_entry(app, &entry.path));
+        let only = match (started.next(), started.next()) {
+            (Some(app), None) => Some(app),
+            _ => None,
+        };
+        listed.or(only).map_or(&entry.path, |app| &app.path).clone()
+    }
+
     /// What a right click at this point is about.
     pub fn subject_at(&self, x: f32, y: f32) -> Option<Subject> {
         if self.naming.is_some() {
@@ -1062,6 +1075,24 @@ mod tests {
         let reply = menu.release(x, y, renderer, &theme).unwrap();
         assert_eq!(reply, Reply::Open(path("Chrome")));
         assert!(menu.subject_at(1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_pinned_program_is_treated_as_the_app_it_belongs_to() {
+        let (mut menu, ..) = menu();
+        let target = |name: &str, target: &str| App { target: Some(target.into()), ..app(name) };
+        menu.apps = vec![
+            target("Editor", "C:\\Editor\\edit.exe"),
+            target("Web app", "C:\\Browser\\proxy.exe"),
+            target("Other web app", "C:\\Browser\\proxy.exe"),
+        ];
+        let entry = |path: &str| App { name: "Pin".into(), path: path.into(), target: None };
+        let found = |path: &str| menu.installed_path(&entry(path));
+        assert_eq!(found("c:\\editor\\EDIT.exe"), path("Editor"));
+        assert_eq!(found(&path("Web app")), path("Web app"));
+        // Shared by two apps, or belonging to none.
+        assert_eq!(found("C:\\Browser\\proxy.exe"), "C:\\Browser\\proxy.exe");
+        assert_eq!(found("C:\\tool.exe"), "C:\\tool.exe");
     }
 
     #[test]
