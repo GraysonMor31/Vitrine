@@ -36,6 +36,7 @@ use crate::draw::{fade, fill, font, single_line, text};
 use crate::glass::{draw_glass, draw_rim, Bounds, Glass, Renderer};
 use crate::layout::Align;
 use crate::theme::{self, Theme};
+use crate::update;
 use crate::wallpaper::{self, Fit};
 use crate::{apps, icons, win};
 
@@ -107,14 +108,16 @@ enum Page {
     Island,
     Pins,
     Wallpaper,
+    Updates,
 }
 
-const PAGES: [(Page, &str); 5] = [
+const PAGES: [(Page, &str); 6] = [
     (Page::Appearance, "Appearance"),
     (Page::Taskbar, "Taskbar"),
     (Page::Island, "Island and dock"),
     (Page::Pins, "Pinned apps"),
     (Page::Wallpaper, "Wallpaper"),
+    (Page::Updates, "Updates"),
 ];
 
 /// What the app should do after the window has had some input.
@@ -139,6 +142,10 @@ pub enum Request {
     SetWallpaper { monitor: Option<String>, path: String },
     SetFit(Fit),
     Slideshow(Option<u32>),
+    CheckForUpdate,
+    InstallUpdate(update::Release),
+    /// Open the page saying what a release changes.
+    ReleaseNotes(String),
 }
 
 /// Which colour the sliders are editing.
@@ -179,6 +186,9 @@ enum Act {
     Fit(Fit),
     Monitor(Option<usize>),
     Slideshow(Option<u32>),
+    CheckForUpdate,
+    InstallUpdate,
+    ReleaseNotes,
 }
 
 enum Widget {
@@ -300,6 +310,8 @@ pub struct Settings {
     folder: String,
     pictures: Vec<String>,
     wallpaper: wallpaper::State,
+    /// Kept while the window is closed: a download carries on.
+    pub update: update::Status,
     /// The display being chosen for; `None` is all of them.
     monitor: Option<usize>,
     icons: HashMap<String, Option<ID2D1Bitmap>>,
@@ -326,6 +338,7 @@ impl Settings {
             folder: String::new(),
             pictures: Vec::new(),
             wallpaper: wallpaper::State::default(),
+            update: update::Status::default(),
             monitor: None,
             icons: HashMap::new(),
             previews: HashMap::new(),
@@ -664,6 +677,36 @@ impl Settings {
         page.line(w, h, gap, previews);
     }
 
+    fn updates(&self, page: &mut Column) {
+        use update::Status;
+
+        page.heading("Updates");
+        page.note(format!("You have Vitrine {}.", update::VERSION));
+        let status = match &self.update {
+            Status::Idle => "Nothing is checked until you ask.".to_string(),
+            Status::Checking => "Checking\u{2026}".to_string(),
+            Status::Newest => "That is the newest version.".to_string(),
+            Status::Found(release) => format!("Vitrine {} is available.", release.version),
+            Status::Downloading(release) => {
+                format!("Downloading Vitrine {}\u{2026}", release.version)
+            }
+            Status::Installing => "Setup is running. Vitrine closes to install it.".to_string(),
+            Status::Failed(why, _) => why.clone(),
+        };
+        page.note(status);
+
+        let busy = self.update.busy();
+        let button = |label: String, act: Act| (Widget::Button(label), (!busy).then_some(act));
+        let mut buttons = Vec::new();
+        if let Some(release) = self.update.offer() {
+            buttons.push(button(format!("Update to {}", release.version), Act::InstallUpdate));
+            buttons.push(button("What is new".to_string(), Act::ReleaseNotes));
+        }
+        buttons.push(button("Check for updates".to_string(), Act::CheckForUpdate));
+        page.y += 6.0;
+        page.line(170.0, 34.0, 10.0, buttons);
+    }
+
     /// Everything in the window, where it is on screen.
     fn controls(&self, config: &Config) -> Vec<Control> {
         let s = self.scale;
@@ -680,6 +723,7 @@ impl Settings {
             Page::Island => self.island_and_dock(&mut page, config),
             Page::Pins => self.pinned(&mut page),
             Page::Wallpaper => self.wallpapers(&mut page),
+            Page::Updates => self.updates(&mut page),
         }
         let mut controls = page.controls;
 
@@ -866,6 +910,21 @@ impl Settings {
                 Request::Redraw
             }
             Act::Slideshow(every) => Request::Slideshow(every),
+            Act::CheckForUpdate => {
+                self.update = update::Status::Checking;
+                Request::CheckForUpdate
+            }
+            Act::InstallUpdate => match self.update.offer().cloned() {
+                Some(release) => {
+                    self.update = update::Status::Downloading(release.clone());
+                    Request::InstallUpdate(release)
+                }
+                None => Request::Stay,
+            },
+            Act::ReleaseNotes => match self.update.offer() {
+                Some(release) => Request::ReleaseNotes(release.page()),
+                None => Request::Stay,
+            },
         }
     }
 
@@ -1399,6 +1458,34 @@ mod tests {
     }
 
     #[test]
+    fn an_update_is_checked_for_offered_and_installed() {
+        let (mut settings, config) = (window(), Config::default());
+        click(&mut settings, &config, tab("Updates"));
+        assert!(settings.page == Page::Updates);
+        let check = click(&mut settings, &config, button("Check for updates"));
+        assert!(matches!(check, Request::CheckForUpdate));
+        // Nothing can be pressed twice.
+        assert_eq!(settings.update, update::Status::Checking);
+        let live = |settings: &Settings, name| {
+            let controls = settings.controls(&config);
+            controls.iter().find(|c| button(name)(c)).map(|c| c.act.is_some())
+        };
+        assert_eq!(live(&settings, "Check for updates"), Some(false));
+
+        let release = update::Release::example("9.9.9");
+        settings.update = update::Status::Found(release.clone());
+        let offered = |c: &Control| matches!(&c.widget, Widget::Button(l) if l == "Update to 9.9.9");
+        match click(&mut settings, &config, button("What is new")) {
+            Request::ReleaseNotes(page) => assert_eq!(page, release.page()),
+            _ => panic!("no page was asked for"),
+        }
+        let request = click(&mut settings, &config, offered);
+        assert!(matches!(request, Request::InstallUpdate(chosen) if chosen == release));
+        assert_eq!(settings.update, update::Status::Downloading(release));
+        assert_eq!(live(&settings, "Update to 9.9.9"), None);
+    }
+
+    #[test]
     fn choosing_a_theme_clears_the_glass_colour() {
         let (mut settings, config) = (window(), Config::default());
         let dark = click(&mut settings, &config, choice("Dark"));
@@ -1617,6 +1704,7 @@ mod tests {
             .into();
         settings.wallpaper.monitors = vec!["left".into(), "right".into()];
         settings.folder = "C:\\Users\\me\\Pictures".into();
+        settings.update = update::Status::Found(update::Release::example("1.0.0-beta3"));
         for (at, (page, _)) in PAGES.into_iter().enumerate() {
             settings.page = page;
             let tint = theme().solid_tint(209);

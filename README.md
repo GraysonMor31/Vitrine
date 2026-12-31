@@ -75,7 +75,8 @@ release:
    `v1.0-beta1`.
 
 The release workflow runs the same tests, then attaches the installer and its
-checksum to a new GitHub release. A version with a suffix, such as `-beta1`, is
+checksum to a new GitHub release. The update button relies on the tag being the
+version and the installer keeping its `Vitrine-Setup-` name. A version with a suffix, such as `-beta1`, is
 marked as a pre-release.
 
 ## What it does
@@ -106,6 +107,7 @@ Right-click the island, the dock, or anywhere on the taskbar but an app for
 | Island and dock | The island's tabs, dock icon size and magnification |
 | Pinned apps | Add, reorder and remove pins |
 | Wallpaper | Pick from a folder, fit, per display, slideshow |
+| Updates | Check for a newer release and install it |
 
 Changes apply at once. Colors are presets or your own, mixed with sliders.
 Wallpaper changes are made to Windows' own setting, so they stay after Vitrine
@@ -268,9 +270,20 @@ Escape to close. The settings can turn the tabs off.
 Tasks and notes are kept in `todos.txt` and `notes.txt` in
 `%APPDATA%\Vitrine`.
 
+### Updates
+
+**Check for updates** on the settings' Updates page looks at this project's
+releases. **Update** downloads that release's setup program, checks it against
+the SHA-256 GitHub gives for it, and runs it. An installed copy is replaced and
+started again without questions; any other copy shows the setup pages, which
+install Vitrine for your account. Betas are offered only while you run one.
+
 ### What leaves your computer
 
-Only the weather tab uses the network, and only once you have typed a city. It
+Only the weather tab and the update check use the network. The update check
+asks GitHub for the list of releases, and only when you press its button.
+
+The weather tab does so only once you have typed a city. It
 sends that name to [Open-Meteo](https://open-meteo.com) to find the place, then
 the place's coordinates to get the forecast, again after 15 minutes if the tab
 is opened. No account or key. Open-Meteo's free service is for non-commercial
@@ -296,6 +309,7 @@ use.
 | `tools.rs`, `textbox.rs`, `clipboard.rs`, `weather.rs` | The island's tabs |
 | `wallpaper.rs`, `dialog.rs` | Windows' wallpaper setting and file pickers |
 | `apps.rs` | Reading the installed apps |
+| `update.rs`, `http.rs` | Finding and installing newer releases, and fetching over HTTPS |
 | `native.rs` | Hiding and restoring the Windows taskbar |
 | `windows_list.rs` | Reading and controlling open windows |
 | `tray.rs`, `overflow.rs` | Background apps' icons and their panel |
