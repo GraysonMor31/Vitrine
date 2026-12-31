@@ -152,10 +152,9 @@ Click the network and volume symbols.
 
 - **Volume**: drag or scroll the slider; click the speaker to mute.
 - **Sound** (the arrow beside the slider): choose the output device, set each
-  app's volume in the mixer, and see under **Spatial sound** whether **Windows
-  Sonic for Headphones** is on, for devices that support it. You can pick it or
-  turn it off there, but Windows may refuse the change from another app; the
-  panel then links to Sound settings.
+  app's volume in the mixer, and turn **Windows Sonic for Headphones** on or off
+  under **Spatial sound**, which is listed for devices that support it. Should
+  Windows refuse the change, the panel links to Sound settings.
 - **Wi-Fi**, **Bluetooth** and **Microphone** buttons turn each on or off. Each
   is there only if the computer has one.
 - The top line says whether you are on Ethernet or Wi-Fi. Click it for wireless

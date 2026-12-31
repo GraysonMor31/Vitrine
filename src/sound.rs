@@ -247,10 +247,21 @@ pub fn sonic() -> Option<bool> {
     Some(active.eq_ignore_ascii_case(&format.to_string()))
 }
 
-/// Turns Windows Sonic on or off. Returns whether Windows allowed it: it may
-/// reserve a format to the program that owns it.
+/// How Windows names "no spatial sound". It turns down an empty name.
+const NO_SPATIAL_SOUND: &str = "{00000000-0000-0000-0000-000000000000}";
+
+/// Turns Windows Sonic on or off. Returns whether Windows allowed it: its
+/// documentation reserves a format to the program that owns it.
 pub fn set_sonic(on: bool) -> Result<bool> {
-    let format = if on { SpatialAudioFormatSubtype::WindowsSonic()? } else { HSTRING::new() };
+    // Every sound on the device restarts, even for the choice already made.
+    if sonic() == Some(on) {
+        return Ok(true);
+    }
+    let format = if on {
+        SpatialAudioFormatSubtype::WindowsSonic()?
+    } else {
+        HSTRING::from(NO_SPATIAL_SOUND)
+    };
     let answer = spatial_device()?.SetDefaultSpatialAudioFormatAsync(&format)?.join()?;
     Ok(answer.Status()? == SetDefaultSpatialAudioFormatStatus::Succeeded)
 }
