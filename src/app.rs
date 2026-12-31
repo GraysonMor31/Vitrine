@@ -8,7 +8,7 @@ use std::rc::Rc;
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE};
 use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, PostMessageW, PostQuitMessage,
@@ -24,15 +24,19 @@ use crate::config::{self, Config, Setting};
 use crate::dialog::{self, Pick};
 use crate::dock::{self, Dock};
 use crate::feed::{Feed, FEED_MESSAGE};
+use crate::flyout;
 use crate::glass::Renderer;
 use crate::island::{Island, CLOCK_TIMER};
 use crate::media;
 use crate::menu::{self, MenuItem};
+use crate::overflow::Overflow;
+use crate::quick::{self, Quick};
 use crate::settings::{self, Request, Settings};
 use crate::start::{self, Change, Naming, Reply, StartMenu, Subject};
 use crate::taskbar::{Taskbar, APPBAR_MESSAGE, POLL_TIMER};
 use crate::theme::{self, Theme};
 use crate::tools;
+use crate::tray;
 use crate::widgets::{self, Click};
 use crate::win;
 use crate::{apps, native, search, wallpaper, windows_list};
@@ -47,6 +51,9 @@ struct App {
     taskbar: Taskbar,
     start: StartMenu,
     settings: Settings,
+    /// The panels behind the taskbar's caret and its network and sound symbols.
+    overflow: Overflow,
+    quick: Quick,
     /// The figures and what is playing, read in the background.
     feed: Feed,
     /// Everything is hidden while something is full-screen. Two sources report
@@ -66,6 +73,8 @@ thread_local! {
     static START_WINDOW: Cell<isize> = const { Cell::new(0) };
     static SETTINGS_WINDOW: Cell<isize> = const { Cell::new(0) };
     static ISLAND_WINDOW: Cell<isize> = const { Cell::new(0) };
+    static OVERFLOW_WINDOW: Cell<isize> = const { Cell::new(0) };
+    static QUICK_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
 pub fn data_dir() -> PathBuf {
@@ -208,8 +217,9 @@ fn group_renamed(text: &str, name: &str, to: Option<&str>) -> String {
 impl App {
     /// Re-reads theme and screen metrics, then repaints the panels.
     fn refresh(&mut self) -> Result<()> {
-        // It is placed and coloured when it opens.
+        // It is placed and coloured when it opens, as are the taskbar's panels.
         self.start.close()?;
+        self.close_flyouts()?;
         self.theme = theme::current(&self.config);
         self.feed.want(self.config.stats, self.config.media);
         self.taskbar_error = None;
@@ -236,6 +246,32 @@ impl App {
         self.taskbar.render(&self.renderer, &self.theme)?;
         self.show_panels();
         self.settings.render(&self.config, &self.theme, &self.renderer)
+    }
+
+    fn close_flyouts(&mut self) -> Result<()> {
+        self.overflow.close()?;
+        self.quick.close()
+    }
+
+    /// The caret or the symbols were clicked: opens their panel, or closes it.
+    fn toggle_flyout(&mut self, click: Click) -> Result<()> {
+        let centre = self.taskbar.above(click);
+        let Self { renderer, theme, start, overflow, quick, .. } = self;
+        let open = match click {
+            Click::Tray => overflow.fly.open,
+            _ => quick.fly.open,
+        };
+        if open {
+            overflow.dismiss()?;
+            return quick.dismiss();
+        }
+        start.close()?;
+        overflow.close()?;
+        quick.close()?;
+        match click {
+            Click::Tray => overflow.open(centre, renderer, theme),
+            _ => quick.open(centre, renderer, theme),
+        }
     }
 
     /// Takes on the colours as they are now set, without moving anything.
@@ -342,6 +378,9 @@ impl App {
             if let Err(error) = self.start.close() {
                 log(&format!("start menu: {error}"));
             }
+            if let Err(error) = self.close_flyouts() {
+                log(&format!("taskbar panel: {error}"));
+            }
         }
         for (hwnd, wanted) in visible {
             let show = if wanted && !hidden { SW_SHOWNOACTIVATE } else { SW_HIDE };
@@ -372,7 +411,25 @@ impl App {
             // Reads the pins back, which undoes an abandoned drag.
             return self.apply_lists();
         }
-        let Self { renderer, config, theme, dock, taskbar, start, feed, .. } = self;
+        if on_bar && message == WM_LBUTTONUP {
+            return match self.taskbar.click(x, y) {
+                click @ (Click::Tray | Click::Quick) => self.toggle_flyout(click),
+                Click::Start => {
+                    self.close_flyouts()?;
+                    if self.start.open {
+                        self.start.dismiss()
+                    } else {
+                        self.start.open(&self.config, &self.theme, &self.renderer)
+                    }
+                }
+                click => {
+                    widget_clicked(click, &self.feed);
+                    self.close_flyouts()?;
+                    self.start.close()
+                }
+            };
+        }
+        let Self { renderer, theme, dock, taskbar, start, feed, .. } = self;
         match message {
             WM_LBUTTONDOWN if on_dock => dock.press(x, y),
             WM_LBUTTONDOWN if on_bar => taskbar.press(x, y),
@@ -386,14 +443,6 @@ impl App {
                 widget_clicked(dock.click(x, y), feed);
                 start.close()?;
             }
-            WM_LBUTTONUP if on_bar => match taskbar.click(x, y) {
-                Click::Start if start.open => start.dismiss()?,
-                Click::Start => start.open(config, theme, renderer)?,
-                click => {
-                    widget_clicked(click, feed);
-                    start.close()?;
-                }
-            },
             WM_MBUTTONUP if on_bar => {
                 if let Some(button) = taskbar.button_at(x, y) {
                     dock::open(&button.launch);
@@ -425,7 +474,7 @@ impl App {
 
     /// Typing, pointing and clicking in the island.
     fn island_input(&mut self, message: u32, wparam: usize, lparam: LPARAM) -> Result<()> {
-        let Self { renderer, theme, island, start, feed, .. } = self;
+        let Self { renderer, theme, island, start, feed, overflow, quick, .. } = self;
         let (x, y) = win::pointer(lparam);
         let save = match message {
             WM_KEYDOWN => {
@@ -447,6 +496,8 @@ impl App {
                 };
                 // As for a click on any other panel.
                 start.close()?;
+                overflow.close()?;
+                quick.close()?;
                 save
             }
             WM_MOUSEMOVE => {
@@ -548,6 +599,10 @@ pub fn start() -> Result<()> {
     START_WINDOW.set(start.glass.hwnd.0 as isize);
     let settings = Settings::new(&renderer)?;
     SETTINGS_WINDOW.set(settings.glass.hwnd.0 as isize);
+    let overflow = Overflow::new(&renderer)?;
+    OVERFLOW_WINDOW.set(overflow.fly.glass.hwnd.0 as isize);
+    let quick = Quick::new(&renderer)?;
+    QUICK_WINDOW.set(quick.fly.glass.hwnd.0 as isize);
     let feed = Feed::start(island.glass.hwnd);
     let mut app = App {
         renderer,
@@ -558,6 +613,8 @@ pub fn start() -> Result<()> {
         taskbar,
         start,
         settings,
+        overflow,
+        quick,
         feed,
         fullscreen_polled: false,
         fullscreen_announced: false,
@@ -588,7 +645,7 @@ fn widget_clicked(click: Click, feed: &Feed) {
             }
         }
         Click::Stats => dock::open("taskmgr.exe"),
-        Click::Done | Click::Start => {}
+        Click::Done | Click::Start | Click::Tray | Click::Quick => {}
     }
 }
 
@@ -658,6 +715,20 @@ fn report_taskbar(error: Option<Option<String>>) {
     }
 }
 
+fn end_task(processes: Vec<u32>) {
+    let mut refused = false;
+    for process in processes {
+        if let Err(error) = windows_list::end(process) {
+            log(&format!("end task {process}: {error}"));
+            refused = true;
+        }
+    }
+    if refused {
+        let text = w!("Windows did not let Vitrine end it. It may be running as administrator.");
+        unsafe { MessageBoxW(None, text, w!("Vitrine"), MB_OK | MB_ICONINFORMATION) };
+    }
+}
+
 /// The panels' right-click menu. No borrow is held while it shows.
 fn panel_menu(owner: HWND, lparam: LPARAM) {
     let (x, y) = win::pointer(lparam);
@@ -673,10 +744,16 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
     // What to pin for a running app: its Start menu entry, which survives
     // updates, else the program.
     let mut pinnable = None;
+    let processes = button.as_ref().map_or_else(Vec::new, |button| {
+        windows_list::processes(&button.windows, button.app_id.as_deref())
+    });
     if let Some(button) = &button {
         items.push(MenuItem::entry(menu::NEW_WINDOW, "New window"));
         if !button.windows.is_empty() {
             items.push(MenuItem::entry(menu::CLOSE_WINDOWS, "Close all windows"));
+        }
+        if !processes.is_empty() {
+            items.push(MenuItem::entry(menu::END_TASK, "End task"));
         }
         if button.pin.is_some() {
             items.push(MenuItem::entry(menu::UNPIN, "Unpin from taskbar"));
@@ -719,6 +796,7 @@ fn panel_menu(owner: HWND, lparam: LPARAM) {
                 button.windows.into_iter().for_each(windows_list::close);
             }
         }
+        menu::END_TASK => end_task(processes),
         menu::TASKBAR => {
             // Reported after the borrow ends: a message box pumps messages.
             report_taskbar(with(|app| {
@@ -1117,6 +1195,128 @@ fn island_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Op
     Some(true)
 }
 
+/// What the taskbar's two panels share. They close as the Start menu does.
+fn flyout_focus(hwnd: HWND, message: u32, wparam: usize) -> Option<bool> {
+    match message {
+        WM_ACTIVATE => {
+            if wparam as u32 & 0xffff == WA_INACTIVE {
+                let _ = unsafe {
+                    PostMessageW(Some(hwnd), flyout::DISMISS_MESSAGE, WPARAM(0), LPARAM(0))
+                };
+            }
+            Some(false)
+        }
+        flyout::DISMISS_MESSAGE => {
+            with(|app| {
+                // It may have taken the keyboard back since.
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    if hwnd == app.overflow.fly.glass.hwnd {
+                        app.overflow.close()?;
+                    } else {
+                        app.quick.close()?;
+                    }
+                }
+                Ok(())
+            });
+            Some(true)
+        }
+        // No right-click menu of the panels' here.
+        WM_RBUTTONUP if hwnd.0 as isize == QUICK_WINDOW.get() => Some(true),
+        _ => None,
+    }
+}
+
+/// Messages for the panel of background apps.
+fn overflow_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<bool> {
+    let (x, y) = win::pointer(lparam);
+    match message {
+        WM_MOUSEMOVE => {
+            with(|app| app.overflow.pointer_moved(x, y, &app.renderer, &app.theme));
+        }
+        WM_MOUSELEAVE => {
+            with(|app| app.overflow.pointer_left(&app.renderer, &app.theme));
+        }
+        WM_LBUTTONDOWN => {}
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            with(|app| {
+                app.overflow.click(x, y, message == WM_RBUTTONUP);
+                Ok(())
+            });
+        }
+        WM_KEYDOWN if wparam == usize::from(VK_ESCAPE.0) => {
+            with(|app| app.overflow.dismiss());
+        }
+        // Alt+F4 must not destroy the window.
+        WM_CLOSE => {
+            with(|app| app.overflow.dismiss());
+        }
+        _ => return flyout_focus(hwnd, message, wparam),
+    }
+    Some(true)
+}
+
+/// Messages for the network and sound panel.
+fn quick_message(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> Option<bool> {
+    let (x, y) = win::pointer(lparam);
+    let reply = match message {
+        WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(wparam as u16);
+            with(|app| app.quick.key(key, &app.renderer, &app.theme))
+        }
+        WM_LBUTTONUP => with(|app| app.quick.release(x, y, &app.renderer, &app.theme)),
+        WM_LBUTTONDOWN => {
+            with(|app| app.quick.press(x, y, &app.renderer, &app.theme));
+            None
+        }
+        WM_MOUSEMOVE => {
+            with(|app| app.quick.pointer_moved(x, y, &app.renderer, &app.theme));
+            None
+        }
+        WM_MOUSELEAVE => {
+            with(|app| app.quick.pointer_left(&app.renderer, &app.theme));
+            None
+        }
+        // The high word is signed, in units of 120 to a notch.
+        WM_MOUSEWHEEL => {
+            let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+            with(|app| app.quick.wheel(notches, &app.renderer, &app.theme));
+            None
+        }
+        WM_CAPTURECHANGED => {
+            with(|app| {
+                app.quick.capture_lost();
+                Ok(())
+            });
+            None
+        }
+        // The panel's one timer, or news from the radios.
+        WM_TIMER | quick::UPDATE_MESSAGE => {
+            with(|app| app.quick.refresh(&app.renderer, &app.theme));
+            None
+        }
+        WM_CLOSE => Some(quick::Reply::Dismiss),
+        _ => return flyout_focus(hwnd, message, wparam),
+    };
+    match reply {
+        Some(quick::Reply::Open(page)) => {
+            // Opened while the panel still has the foreground, so that the new
+            // window may take it.
+            let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+            dock::open(page);
+            with(|app| app.quick.close());
+        }
+        Some(quick::Reply::QuickSettings) => {
+            with(|app| app.quick.dismiss());
+            windows_list::windows_key('a');
+        }
+        Some(quick::Reply::Dismiss) => {
+            with(|app| app.quick.dismiss());
+        }
+        Some(quick::Reply::Stay) | None => {}
+    }
+    Some(true)
+}
+
 /// Returns `true` if the message is fully handled.
 pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     if hwnd.0 as isize == START_WINDOW.get() {
@@ -1131,6 +1331,16 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     }
     if hwnd.0 as isize == ISLAND_WINDOW.get() {
         if let Some(handled) = island_message(hwnd, message, wparam, lparam) {
+            return handled;
+        }
+    }
+    if hwnd.0 as isize == OVERFLOW_WINDOW.get() {
+        if let Some(handled) = overflow_message(hwnd, message, wparam, lparam) {
+            return handled;
+        }
+    }
+    if hwnd.0 as isize == QUICK_WINDOW.get() {
+        if let Some(handled) = quick_message(hwnd, message, wparam, lparam) {
             return handled;
         }
     }
@@ -1149,6 +1359,10 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     }
     match message {
         FEED_MESSAGE => with(|app| app.feed_changed()).is_some(),
+        tray::CHANGED_MESSAGE => {
+            with(|app| app.overflow.refresh(&app.renderer, &app.theme));
+            true
+        }
         WM_RBUTTONUP => {
             panel_menu(hwnd, lparam);
             true

@@ -8,8 +8,10 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, WPARA
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -180,6 +182,60 @@ pub fn minimize(id: isize) {
     post(id, WM_SYSCOMMAND, SC_MINIMIZE as usize);
 }
 
+fn file_name(path: &str) -> String {
+    path.rsplit('\\').next().unwrap_or_default().to_lowercase()
+}
+
+/// Whether "End task" may end this program. Ending Explorer would take the
+/// desktop and the Windows shell with it.
+fn may_end(process: u32, program: &str) -> bool {
+    process != 0 && process != std::process::id() && file_name(program) != "explorer.exe"
+}
+
+/// Every process of the packaged app with this id.
+fn of_package(id: &str) -> Vec<u32> {
+    let mut processes = vec![0u32; 4096];
+    let mut used = 0;
+    let size = (processes.len() * size_of::<u32>()) as u32;
+    if unsafe { K32EnumProcesses(processes.as_mut_ptr(), size, &mut used) }.as_bool() {
+        processes.truncate(used as usize / size_of::<u32>());
+    } else {
+        processes.clear();
+    }
+    processes.retain(|&process| package_app_id(process).as_deref() == Some(id));
+    processes
+}
+
+/// The processes "End task" would end for an app's windows.
+pub fn processes(windows: &[isize], app_id: Option<&str>) -> Vec<u32> {
+    let mut found = Vec::new();
+    for &id in windows {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(handle(id), Some(&mut process)) };
+        // A Store app's window is often drawn by a host that serves them all,
+        // so it is the app's own processes that are wanted.
+        if file_name(&program(process)) == "applicationframehost.exe" {
+            found.extend(app_id.into_iter().flat_map(of_package));
+        } else {
+            found.push(process);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found.retain(|&process| may_end(process, &program(process)));
+    found
+}
+
+/// Ends a process at once: it gets no chance to save anything.
+pub fn end(process: u32) -> windows::core::Result<()> {
+    unsafe {
+        let opened = OpenProcess(PROCESS_TERMINATE, false, process)?;
+        let ended = TerminateProcess(opened, 1);
+        let _ = CloseHandle(opened);
+        ended
+    }
+}
+
 /// Asks politely, as the close button does.
 pub fn close(id: isize) {
     post(id, WM_CLOSE, 0);
@@ -232,6 +288,28 @@ mod tests {
         let own = std::env::current_exe().unwrap();
         assert!(super::program(std::process::id()).eq_ignore_ascii_case(&own.to_string_lossy()));
         assert_eq!(super::program(0), "");
+    }
+
+    #[test]
+    fn end_task_spares_the_shell_and_itself() {
+        assert!(!super::may_end(4321, "C:\\Windows\\Explorer.EXE"));
+        assert!(!super::may_end(std::process::id(), "C:\\vitrine.exe"));
+        assert!(!super::may_end(0, ""));
+        assert!(super::may_end(4321, "C:\\Games\\game.exe"));
+    }
+
+    #[test]
+    fn a_process_is_ended() {
+        use std::os::windows::process::CommandExt;
+        // A program of our own that would otherwise wait half a minute.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000) // No window.
+            .spawn()
+            .unwrap();
+        super::end(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1));
     }
 
     /// Changes nothing. Run with `-- --ignored --nocapture` to see which

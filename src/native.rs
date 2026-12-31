@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOWNA, WM_QUIT,
 };
 
-use crate::{win, windows_list};
+use crate::{tray as tray_window, win, windows_list};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -56,7 +56,7 @@ fn read_saved() -> Option<Saved> {
 
 /// Explorer's taskbar. Other shells put a window of the same class in front of
 /// it to receive tray icons, so the owning program has to match too.
-fn tray() -> Option<HWND> {
+pub fn tray() -> Option<HWND> {
     let mut after = None;
     while let Ok(hwnd) =
         unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), PCWSTR::null()) }
@@ -71,6 +71,12 @@ fn tray() -> Option<HWND> {
     None
 }
 
+/// Every app bar request Vitrine makes, sent straight to Explorer even while
+/// our tray window stands in front of it.
+pub fn appbar(message: u32, data: &mut APPBARDATA) -> usize {
+    tray_window::aside(|| unsafe { SHAppBarMessage(message, data) })
+}
+
 fn appbar_data() -> APPBARDATA {
     APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
@@ -83,7 +89,7 @@ fn set_state(state: u32) {
     let mut data = appbar_data();
     data.hWnd = hwnd;
     data.lParam = LPARAM(state as isize);
-    unsafe { SHAppBarMessage(ABM_SETSTATE, &mut data) };
+    appbar(ABM_SETSTATE, &mut data);
 }
 
 fn set_visible(visible: bool) {
@@ -104,7 +110,7 @@ pub fn hide() -> Result<(), String> {
         return Err("another program is already hiding the Windows taskbar".into());
     }
     let mut data = appbar_data();
-    let current = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32;
+    let current = appbar(ABM_GETSTATE, &mut data) as u32;
     // A file left by a crash holds the real original; do not overwrite it with
     // the auto-hide state we set ourselves.
     let state = read_saved().map_or(current, |saved| saved.state);

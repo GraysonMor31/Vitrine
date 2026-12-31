@@ -1,7 +1,6 @@
 //! The taskbar: a glass bar that reserves its space like the Windows one, with
-//! Start, pinned and running apps, quick settings and a clock.
-//!
-//! Not yet here: notification-area (tray) icons.
+//! Start, pinned and running apps, the background apps, network and sound, and
+//! a clock.
 
 use std::collections::HashMap;
 
@@ -17,21 +16,25 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
+    ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, KillTimer, RegisterShellHookWindow, SetTimer, SM_CXSCREEN, SM_CYSCREEN,
-    WM_APP,
+    GetSystemMetrics, GetWindowRect, KillTimer, RegisterShellHookWindow, SetTimer, SM_CXSCREEN,
+    SM_CYSCREEN, WM_APP,
 };
 
 use crate::buttons::{arrange, click_action, Action, Button, Pin};
 use crate::config::Config;
 use crate::drag::{self, Drag};
-use crate::draw::{fill, font, text};
+use crate::draw::{fill, font, symbols, text};
 use crate::feed::Snapshot;
 use crate::glass::{draw_rim, Bounds, Glass, Renderer};
 use crate::layout::{Align, BarLayout, Target};
+use crate::network::{self, Link};
+use crate::quick::{link_glyph, volume_glyph};
+use crate::sound::{self, Flow, Volume};
 use crate::theme::Theme;
+use crate::tray::{self, Tray};
 use crate::widgets::{self, Change, Click, Painter, Shown};
 use crate::windows_list::{self, WindowList};
 use crate::{apps, clock, dock, icons, native, win};
@@ -70,6 +73,12 @@ pub struct Taskbar {
     shown: Shown,
     tracking: bool,
     time: (String, String),
+    /// How the computer is connected and how loud, for the symbols.
+    status: (Link, Option<Volume>),
+    /// Takes in the background apps' icons while the bar is on.
+    tray: Option<Tray>,
+    /// Explorer's taskbar window when we last hid it.
+    explorer: isize,
 }
 
 impl Taskbar {
@@ -94,6 +103,9 @@ impl Taskbar {
             shown: Shown::default(),
             tracking: false,
             time: Default::default(),
+            status: Default::default(),
+            tray: None,
+            explorer: 0,
         })
     }
 
@@ -111,13 +123,17 @@ impl Taskbar {
     pub fn enable(&mut self, config: &Config, theme: &Theme) -> std::result::Result<(), String> {
         if !self.active {
             native::hide()?;
+            self.explorer = explorer();
             let mut data = self.appbar();
+            native::appbar(ABM_NEW, &mut data);
             unsafe {
-                SHAppBarMessage(ABM_NEW, &mut data);
                 // Tells us when windows open and close, between polls.
                 let _ = RegisterShellHookWindow(self.glass.hwnd);
                 SetTimer(Some(self.glass.hwnd), POLL_TIMER, 500, None);
             }
+            // Windows' own tray is out of reach while its taskbar is hidden.
+            self.tray = Tray::start(self.glass.hwnd);
+            self.status = status();
             self.active = true;
         }
 
@@ -145,22 +161,30 @@ impl Taskbar {
         self.drag = None;
         self.reserved = RECT::default();
         let mut data = self.appbar();
-        unsafe {
-            SHAppBarMessage(ABM_REMOVE, &mut data);
-            let _ = KillTimer(Some(self.glass.hwnd), POLL_TIMER);
-        }
+        native::appbar(ABM_REMOVE, &mut data);
+        let _ = unsafe { KillTimer(Some(self.glass.hwnd), POLL_TIMER) };
+        self.tray = None;
         native::restore();
     }
 
     /// Explorer restarted: it has forgotten our space and shows its taskbar.
+    /// We ask for tray icons with the message it announces that with, so only a
+    /// new taskbar of its own counts.
     pub fn reattach(&mut self) -> Result<()> {
         if !self.active {
             return Ok(());
         }
+        let explorer = explorer();
+        if explorer == self.explorer {
+            return Ok(());
+        }
+        self.explorer = explorer;
         self.reserved = RECT::default();
         let mut data = self.appbar();
-        unsafe { SHAppBarMessage(ABM_NEW, &mut data) };
+        native::appbar(ABM_NEW, &mut data);
         native::hide_again();
+        // Programs answered it while its new taskbar was still in front.
+        tray::ask();
         self.place()
     }
 
@@ -175,11 +199,11 @@ impl Taskbar {
         let strip = height + margin * 2;
         let mut data = self.appbar();
         data.rc = RECT { left: 0, top: screen_h - strip, right: screen_w, bottom: screen_h };
-        unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };
+        native::appbar(ABM_QUERYPOS, &mut data);
         data.rc.top = data.rc.bottom - strip;
         // Setting an unchanged space would still notify every window.
         if data.rc != self.reserved {
-            unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
+            native::appbar(ABM_SETPOS, &mut data);
             self.reserved = data.rc;
         }
 
@@ -237,7 +261,10 @@ impl Taskbar {
             return Ok(());
         }
         native::keep_hidden();
-        if self.read() {
+        let now = status();
+        let changed = now != self.status;
+        self.status = now;
+        if self.read() || changed {
             self.render(renderer, theme)?;
         }
         Ok(())
@@ -259,13 +286,16 @@ impl Taskbar {
         let held = self.drag.as_ref().filter(|drag| drag.moving);
         let held = held.and_then(|drag| self.buttons.iter().position(|b| b.key == drag.item));
 
-        let Self { glass, buttons, icons, hover, media_hover, shown, foreground, time, .. } = self;
+        let Self {
+            glass, buttons, icons, hover, media_hover, shown, foreground, time, status, ..
+        } = self;
         glass.draw(|target| {
             draw_rim(target, panel, radius, theme.rim, hairline)?;
 
             let hovered = match *hover {
                 _ if held.is_some() => held.and_then(|i| layout.apps.get(i).copied()),
                 Some(Target::Start) => Some(layout.start),
+                Some(Target::Tray) => Some(layout.tray),
                 Some(Target::QuickSettings) => Some(layout.quick),
                 Some(Target::Clock) => Some(layout.clock),
                 Some(Target::App(i)) => layout.apps.get(i).copied(),
@@ -277,7 +307,15 @@ impl Taskbar {
             }
 
             start_glyph(target, layout.start, s, theme)?;
-            sliders_glyph(target, layout.quick, s, theme)?;
+            let glyphs = symbols(&renderer.dwrite, 15.0 * s)?;
+            text(target, "\u{E70E}", &glyphs, layout.tray, theme.text)?;
+            let half = layout.quick.w / 2.0;
+            let network = Bounds { x: layout.quick.x + 2.0 * s, w: half, ..layout.quick };
+            let sound = Bounds { x: layout.quick.x + half - 2.0 * s, w: half, ..layout.quick };
+            let link = link_glyph(status.0).to_string();
+            text(target, &link, &glyphs, network, theme.text)?;
+            let loud = volume_glyph(status.1.as_ref()).to_string();
+            text(target, &loud, &glyphs, sound, theme.text)?;
 
             let painter = Painter { target, renderer, theme, u: s };
             let Shown { latest, cover, .. } = shown;
@@ -431,7 +469,8 @@ impl Taskbar {
                 return self.media_at(x, y).map_or(Click::Done, Click::Media);
             }
             Some(Target::Stats) => return Click::Stats,
-            Some(Target::QuickSettings) => windows_list::windows_key('a'),
+            Some(Target::Tray) => return Click::Tray,
+            Some(Target::QuickSettings) => return Click::Quick,
             Some(Target::Clock) => windows_list::windows_key('n'),
             Some(Target::App(index)) => {
                 let Some(button) = self.buttons.get(index) else { return Click::Done };
@@ -446,6 +485,15 @@ impl Taskbar {
         }
         Click::Done
     }
+    /// Where on the screen a panel for the caret or the symbols is centred.
+    pub fn above(&self, what: Click) -> i32 {
+        let layout = self.layout();
+        let area = if what == Click::Tray { layout.tray } else { layout.quick };
+        let mut window = RECT::default();
+        let _ = unsafe { GetWindowRect(self.glass.hwnd, &mut window) };
+        window.left + (area.x + area.w / 2.0) as i32
+    }
+
     /// The app button under the pointer, if any.
     pub fn button_at(&self, x: f32, y: f32) -> Option<Button> {
         match self.layout().hit(x, y) {
@@ -476,16 +524,12 @@ fn start_glyph(target: &ID2D1RenderTarget, area: Bounds, s: f32, theme: &Theme) 
     Ok(())
 }
 
-/// Two sliders, standing for quick settings.
-fn sliders_glyph(target: &ID2D1RenderTarget, area: Bounds, s: f32, theme: &Theme) -> Result<()> {
-    let grid = centred(area, 18.0 * s, 14.0 * s);
-    for (row, knob) in [(0.0, 11.0), (8.0, 3.0)] {
-        let track = Bounds { x: grid.x, y: grid.y + (row + 2.0) * s, w: grid.w, h: 2.0 * s };
-        fill(target, track, s, theme.subtle)?;
-        let dot = Bounds { x: grid.x + knob * s, y: grid.y + row * s, w: 6.0 * s, h: 6.0 * s };
-        fill(target, dot, 3.0 * s, theme.text)?;
-    }
-    Ok(())
+fn explorer() -> isize {
+    native::tray().map_or(0, |hwnd| hwnd.0 as isize)
+}
+
+fn status() -> (Link, Option<Volume>) {
+    (network::link(), sound::volume(Flow::Output))
 }
 
 /// Never turns the bar on, which would hide the Windows taskbar, and never

@@ -14,6 +14,7 @@ use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
     SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 pub fn load(
     target: &ID2D1RenderTarget,
@@ -24,6 +25,26 @@ pub fn load(
     let size = SIZE { cx: size, cy: size };
     let flags = SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK;
     image(target, wic, path, size, flags, WICBitmapUsePremultipliedAlpha)
+}
+
+/// An icon a program has handed over, such as a tray icon.
+pub fn from_icon(
+    target: &ID2D1RenderTarget,
+    wic: &IWICImagingFactory,
+    icon: HICON,
+) -> Result<ID2D1Bitmap> {
+    unsafe {
+        let converter = wic.CreateFormatConverter()?;
+        converter.Initialize(
+            &wic.CreateBitmapFromHICON(icon)?,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        target.CreateBitmapFromWicBitmap(&converter, None)
+    }
 }
 
 /// A picture's preview. It may be larger than `size`, and has the picture's own
@@ -179,6 +200,16 @@ mod tests {
         // Never scaled up.
         let read = decode(&canvas, &wic, &path, SIZE { cx: 800, cy: 800 }).unwrap();
         assert_eq!(side(&read), (400, 200));
+    }
+
+    #[test]
+    fn a_handed_over_icon_is_drawn() {
+        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+        let wic = testing::wic();
+        let canvas = testing::canvas(&wic, 64, 64);
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap();
+        assert!(side(&from_icon(&canvas, &wic, icon).unwrap()).0 > 0);
+        assert!(from_icon(&canvas, &wic, HICON::default()).is_err());
     }
 
     #[test]
