@@ -25,6 +25,7 @@ mod icons;
 mod island;
 mod layout;
 mod media;
+mod memory;
 mod menu;
 mod native;
 mod network;

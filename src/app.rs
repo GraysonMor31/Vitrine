@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -40,6 +41,7 @@ use crate::theme::{self, Theme};
 use crate::tools;
 use crate::tray;
 use crate::widgets::{self, Click};
+use crate::memory::Trim;
 use crate::win;
 use crate::{apps, native, search, wallpaper, windows_list};
 
@@ -66,6 +68,8 @@ struct App {
     fullscreen_announced: bool,
     /// Why the taskbar could not be turned on at the last refresh.
     taskbar_error: Option<String>,
+    /// Hands idle memory back.
+    trim: Trim,
 }
 
 thread_local! {
@@ -627,6 +631,10 @@ impl App {
                     self.fullscreen_polled = fullscreen;
                     self.show_panels();
                 }
+                // Not under a panel being used, which would fetch it all back.
+                if !self.start.open && !self.settings.open {
+                    self.trim.tick(Instant::now());
+                }
             }
             self.island.timer(id, &self.renderer, &self.theme)
         } else if hwnd == self.taskbar.glass.hwnd && id == POLL_TIMER {
@@ -682,6 +690,7 @@ pub fn start() -> Result<()> {
         fullscreen_polled: false,
         fullscreen_announced: false,
         taskbar_error: None,
+        trim: Trim::new(),
     };
     app.refresh()?;
     APP.with(|slot| *slot.borrow_mut() = Some(app));

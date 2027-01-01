@@ -3,8 +3,8 @@
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ROUNDED_RECT,
+    ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -102,19 +102,7 @@ pub fn text(
     area: Bounds,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
-    let wide: Vec<u16> = value.encode_utf16().collect();
-    unsafe {
-        let brush = target.CreateSolidColorBrush(&color, None)?;
-        target.DrawText(
-            &wide,
-            style,
-            &area.rect(),
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
-    Ok(())
+    write(target, value, style, area, color, D2D1_DRAW_TEXT_OPTIONS_CLIP)
 }
 
 /// Like [`text`], with emoji in their own colours.
@@ -125,17 +113,22 @@ pub fn colored(
     area: Bounds,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
+    write(target, value, style, area, color, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+}
+
+fn write(
+    target: &ID2D1RenderTarget,
+    value: &str,
+    style: &IDWriteTextFormat,
+    area: Bounds,
+    color: D2D1_COLOR_F,
+    options: D2D1_DRAW_TEXT_OPTIONS,
+) -> Result<()> {
     let wide: Vec<u16> = value.encode_utf16().collect();
     unsafe {
         let brush = target.CreateSolidColorBrush(&color, None)?;
-        target.DrawText(
-            &wide,
-            style,
-            &area.rect(),
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+        let area = area.rect();
+        target.DrawText(&wide, style, &area, &brush, options, DWRITE_MEASURING_MODE_NATURAL);
     }
     Ok(())
 }
