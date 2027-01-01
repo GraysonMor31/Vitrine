@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # Qlty coverage upload (OIDC)
 
 jobs:
   build:
@@ -46,8 +47,21 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
 
+      - name: Add the LLVM tools for coverage
+        run: rustup component add llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      # Runs the same tests as cargo test, instrumented for coverage.
       - name: Test
-        run: cargo test --locked --target $env:TARGET
+        run: cargo llvm-cov --locked --target $env:TARGET --lcov --output-path lcov.info
+
+      - name: Upload coverage to Qlty
+        if: github.event.pull_request.head.repo.fork != true
+        uses: qltysh/qlty-action/coverage@v2
+        with:
+          oidc: true
+          files: lcov.info
 
       - name: Build
         run: cargo build --locked --release --target $env:TARGET
