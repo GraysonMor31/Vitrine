@@ -57,7 +57,7 @@ It is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php), on Windows,
 after a release build made with `--target x86_64-pc-windows-msvc`:
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.0-beta3 installer\vitrine.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.0 installer\vitrine.iss
 ```
 
 The setup program lands in `dist\`.
