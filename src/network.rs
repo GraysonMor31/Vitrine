@@ -170,11 +170,19 @@ pub fn wireless() -> Wireless {
     if asked != 0 || list.is_null() {
         return Wireless::Networks(Vec::new());
     }
-    // SAFETY: the entries follow one another, as many as the list says.
+    // SAFETY: `list` is non-null here (checked above) and owned by WLAN API.
+    // Entries are contiguous, with count reported by `dwNumberOfItems`.
     let found = unsafe {
         let count = (*list).dwNumberOfItems as usize;
-        let first = std::ptr::addr_of!((*list).Network) as *const WLAN_AVAILABLE_NETWORK;
-        let found = std::slice::from_raw_parts(first, count).iter().filter_map(describe).collect();
+        let found = if count == 0 {
+            Vec::new()
+        } else {
+            let first = std::ptr::addr_of!((*list).Network) as *const WLAN_AVAILABLE_NETWORK;
+            std::slice::from_raw_parts(first, count)
+                .iter()
+                .filter_map(describe)
+                .collect()
+        };
         WlanFreeMemory(list as *const c_void);
         found
     };
