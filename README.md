@@ -57,7 +57,7 @@ It is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php), on Windows,
 after a release build made with `--target x86_64-pc-windows-msvc`:
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.0 installer\vitrine.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.1 installer\vitrine.iss
 ```
 
 The setup program lands in `dist\`.
@@ -197,9 +197,9 @@ automatic hiding. Then restart Explorer or sign out.
 
 ## Start menu
 
-Click the grid button on the taskbar. It has a search box, your pinned items in
-a grid, your groups as folders, and every installed app (the list Windows' own
-"All apps" shows).
+Click the grid button on the taskbar, or tap the Windows key. It has a search
+box, your pinned items in a grid, your groups as folders, and every installed
+app (the list Windows' own "All apps" shows).
 
 - Type to filter by name. Names that start with what you typed come first.
 - Click an app, or move with the arrow keys and press Enter. While searching,
@@ -207,8 +207,19 @@ a grid, your groups as folders, and every installed app (the list Windows' own
 - Escape, the Start button, or clicking anywhere else closes it.
 - It searches app names only: no files, no web.
 
-The Windows key still opens Windows' own Start menu. The list is read when the
-menu first opens and re-read each time after that, so new installs show up.
+The list is read when the menu first opens and re-read each time after that, so
+new installs show up.
+
+Only a tap of the Windows key by itself is taken; Win+E, Win+R and the other
+shortcuts work as before. To do this Vitrine watches the keyboard for as long as
+its taskbar is on, and keeps nothing that is typed. Windows' own Start menu
+still opens:
+
+- on Ctrl+Esc,
+- over a full-screen program,
+- while a program run as administrator has the keyboard, which Windows does not
+  let Vitrine see,
+- and while Vitrine's taskbar is off.
 
 ### Moving things
 
@@ -325,6 +336,7 @@ use.
 | `native.rs` | Hiding and restoring the Windows taskbar |
 | `windows_list.rs` | Reading and controlling open windows |
 | `tray.rs`, `overflow.rs` | Background apps' icons and their panel |
+| `winkey.rs` | Opening the Start menu on a tap of the Windows key |
 | `quick.rs`, `flyout.rs` | The network and sound panel |
 | `sound.rs`, `network.rs`, `radios.rs` | Audio devices, the connection, Wi-Fi and Bluetooth |
 | `app.rs`, `win.rs`, `main.rs` | State, windows, message loop |
@@ -348,8 +360,7 @@ Get-Process vitrine | Select-Object Id, @{n='PrivateMB';e={[math]::Round($_.Priv
    - Budget risk: at roughly 35 to 40 bytes per file, a million files is about
      40 MB and three million is past 100 MB. With several large drives you may
      need to choose which to index, or keep part of the index on disk.
-3. **Start menu.** File results from the search index, and possibly opening on
-   the Win key, which needs a low-level keyboard hook.
+3. **Start menu.** File results from the search index.
 4. **Island extras.** Notifications.
 5. **Personalization.** Fonts, sizes and rounding, and wallpapers that move.
 

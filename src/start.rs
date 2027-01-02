@@ -217,7 +217,8 @@ impl StartMenu {
         unsafe {
             self.previous = GetForegroundWindow();
             let _ = ShowWindow(hwnd, SW_SHOW);
-            // Allowed because the click that got us here was ours.
+            // Allowed because the click that got us here was ours, or the
+            // Windows key, whose release we sent on ourselves.
             if !SetForegroundWindow(hwnd).as_bool() {
                 crate::app::log("start menu: Windows did not give it the keyboard");
             }

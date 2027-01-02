@@ -42,6 +42,7 @@ use crate::theme::Theme;
 use crate::tray::{self, Tray};
 use crate::widgets::{self, Change, Click, Painter, Shown};
 use crate::windows_list::{self, WindowList};
+use crate::winkey::WinKey;
 use crate::{apps, clock, dock, icons, native, win};
 
 /// Sent by the shell to registered app bars.
@@ -117,6 +118,8 @@ pub struct Taskbar {
     status: (Link, Option<Volume>),
     /// Takes in the background apps' icons while the bar is on.
     tray: Option<Tray>,
+    /// Gives the Windows key to our Start menu while the bar is on.
+    win_key: Option<WinKey>,
     /// Explorer's taskbar window when we last hid it.
     explorer: isize,
 }
@@ -153,6 +156,7 @@ impl Taskbar {
             time: Default::default(),
             status: Default::default(),
             tray: None,
+            win_key: None,
             explorer: 0,
         })
     }
@@ -181,6 +185,7 @@ impl Taskbar {
             }
             // Windows' own tray is out of reach while its taskbar is hidden.
             self.tray = Tray::start(self.glass.hwnd);
+            self.win_key = WinKey::start(self.glass.hwnd);
             self.status = status();
             self.active = true;
         }
@@ -212,6 +217,7 @@ impl Taskbar {
         native::appbar(ABM_REMOVE, &mut data);
         let _ = unsafe { KillTimer(Some(self.glass.hwnd), POLL_TIMER) };
         self.tray = None;
+        self.win_key = None;
         native::restore();
     }
 

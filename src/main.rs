@@ -52,6 +52,7 @@ mod weather;
 mod widgets;
 mod win;
 mod windows_list;
+mod winkey;
 
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};

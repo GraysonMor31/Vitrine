@@ -1,12 +1,12 @@
 ; Vitrine's installer, built with Inno Setup 6. After a release build:
 ;
-;   ISCC /DAppVersion=1.0.0 installer\vitrine.iss
+;   ISCC /DAppVersion=1.0.1 installer\vitrine.iss
 ;
 ; The setup program lands in dist\. It installs for the signed-in user only, so
 ; it never asks for administrator rights.
 
 #ifndef AppVersion
-  #error Pass the version, for example /DAppVersion=1.0.0
+  #error Pass the version, for example /DAppVersion=1.0.1
 #endif
 ; Windows' version details take numbers only, so a suffix such as -beta1 is left
 ; off those.

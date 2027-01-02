@@ -43,7 +43,7 @@ use crate::tray;
 use crate::widgets::{self, Click};
 use crate::memory::Trim;
 use crate::win;
-use crate::{apps, native, search, wallpaper, windows_list};
+use crate::{apps, native, search, wallpaper, windows_list, winkey};
 
 struct App {
     /// Shared so that a menu can draw while nothing is borrowed.
@@ -323,6 +323,16 @@ impl App {
         }
     }
 
+    /// The Start button was pressed, or the Windows key tapped.
+    fn toggle_start(&mut self) -> Result<()> {
+        self.close_flyouts()?;
+        if self.start.open {
+            return self.start.dismiss();
+        }
+        let over = self.taskbar.start_piece();
+        self.start.open(over, &self.config, &self.theme, &self.renderer)
+    }
+
     /// Takes on the colours as they are now set, without moving anything.
     fn recolor(&mut self) -> Result<()> {
         self.theme = theme::current(&self.config);
@@ -424,6 +434,8 @@ impl App {
             (self.taskbar.glass.hwnd, self.taskbar.active),
         ];
         let hidden = self.fullscreen_polled || self.fullscreen_announced;
+        // Over a full-screen program the key is Windows', whose menu can show.
+        winkey::take(self.taskbar.active && !hidden);
         if hidden {
             if let Err(error) = self.start.close() {
                 log(&format!("start menu: {error}"));
@@ -475,15 +487,7 @@ impl App {
                 click @ (Click::Tray | Click::Quick | Click::Group(_)) => {
                     self.toggle_flyout(click)
                 }
-                Click::Start => {
-                    self.close_flyouts()?;
-                    if self.start.open {
-                        self.start.dismiss()
-                    } else {
-                        let over = self.taskbar.start_piece();
-                        self.start.open(over, &self.config, &self.theme, &self.renderer)
-                    }
-                }
+                Click::Start => self.toggle_start(),
                 click => {
                     widget_clicked(click, &self.feed);
                     self.close_flyouts()?;
@@ -1515,6 +1519,7 @@ pub fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
     }
     match message {
         FEED_MESSAGE => with(|app| app.feed_changed()).is_some(),
+        winkey::TAPPED_MESSAGE => with(|app| app.toggle_start()).is_some(),
         tray::CHANGED_MESSAGE => {
             with(|app| app.overflow.refresh(&app.renderer, &app.theme));
             true
